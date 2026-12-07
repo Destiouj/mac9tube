@@ -916,7 +916,7 @@ int main(void)
     if (!init_window())
         return 1;
 
-    g_app.qt = qt_stream_new(g_app.win, g_app.net);
+    g_app.qt = qt_stream_new(g_app.win, g_app.net, g_app.ot);
     g_app.want_video = g_app.prefs.default_video;
     updater_init(g_app.net, &g_app.running, g_app.prefs.check_updates, set_banner);
     if (!qt_stream_available())
@@ -932,7 +932,7 @@ int main(void)
 
     while (g_app.running) {
         bool playing = qt_stream_is_playing(g_app.qt);
-        bool urgent_net = qt_stream_is_downloading(g_app.qt) || yt_client_busy(g_app.yt) || updater_busy();
+        bool urgent_net = qt_stream_needs_net(g_app.qt) || yt_client_busy(g_app.yt) || updater_busy();
         bool hot = urgent_net || playing || (g_app.net && au_net_active(g_app.net) > 0);
         EventRecord ev;
         if (WaitNextEvent(everyEvent, &ev, (urgent_net || playing) ? 0L : (hot ? 1L : 8L), NULL)) {
@@ -982,8 +982,7 @@ int main(void)
         }
 
         unsigned long now = TickCount();
-        bool has_net_work = (g_app.net && au_net_active(g_app.net) > 0);
-        bool pump_net = !playing || urgent_net || has_net_work || (now - last_bg_net_tick) >= 3UL;
+        bool pump_net = !playing || urgent_net || (now - last_bg_net_tick) >= 2UL;
         if (pump_net) {
             last_bg_net_tick = now;
             if (g_app.entropy)

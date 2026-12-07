@@ -1,3 +1,4 @@
+#include "app/qt_datah.h"
 #include "app/updater.h"
 #include "app/yt_innertube.h"
 #include "core/core.h"
@@ -335,6 +336,21 @@ static void test_sidx_and_slice(void)
     au_buf_free(&mb);
 }
 
+static void test_virt_layout(void)
+{
+    M9VirtLayout l;
+    m9_virt_layout_init(&l, 1000, 2500, 300);
+    CHECK(l.moov_off == 28 + 1000 + 2500);
+    CHECK(l.total_size == 28 + 1000 + 2500 + 300);
+
+    uint64_t rel = 0, av = 0;
+    CHECK(m9_virt_layout_locate(&l, 0, &rel, &av) == M9_REG_HDR && rel == 0 && av == 28);
+    CHECK(m9_virt_layout_locate(&l, 28, &rel, &av) == M9_REG_TRK0 && rel == 0 && av == 1000);
+    CHECK(m9_virt_layout_locate(&l, 1028, &rel, &av) == M9_REG_TRK1 && rel == 0 && av == 2500);
+    CHECK(m9_virt_layout_locate(&l, 3528, &rel, &av) == M9_REG_MOOV && rel == 0 && av == 300);
+    CHECK(m9_virt_layout_locate(&l, 3828, &rel, &av) == M9_REG_EOF && av == 0);
+}
+
 int main(void)
 {
     test_vid_extract();
@@ -343,6 +359,7 @@ int main(void)
     test_playlist_extract_and_parse();
     test_updater_parse();
     test_sidx_and_slice();
+    test_virt_layout();
     printf("test_mac9tube: all checks passed\n");
     return 0;
 }

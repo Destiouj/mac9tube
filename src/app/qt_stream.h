@@ -1,14 +1,13 @@
-/* Embedded & Fullscreen QuickTime 6 RAM streamer for Mac9Tube (Mac OS 9).
+/* Embedded & Fullscreen QuickTime 6 HTTPS streamer for Mac9Tube (Mac OS 9).
  *
- * 100% local, ZERO hard drive writes, ZERO 127.0.0.1 loopback proxy:
- *   - Default Quiet Stream (buffer_full_ram=false): fetches only the tiny
- *     MP4 'moov' / DASH 'sidx' index first, then streams ~10-15s segments
- *     into Mac OS 9 Temporary Memory (TempNewHandle) and plays them directly
- *     via QuickTime 6's native HandleDataHandler (NewMovieFromDataRef 'hndl').
- *     Preloads the next segment in the background and frees old segments so
- *     RAM stays ~2 MB even on long videos.
- *   - Optional Full RAM mode (buffer_full_ram=true): pre-allocates one single
- *     TempNewHandle, downloads the full track into RAM, plays via 'hndl',
+ *   - Default Quiet Stream (buffer_full_ram=false): registers an in-process
+ *     QuickTime 6 DataHandler ('dhlr'/'m9tb'), fetches only the MP4 'moov' /
+ *     DASH 'moof' headers, and opens ONE continuous movie with the full
+ *     duration right in QuickTime's scrub bar. Streams on demand from a 2 MB
+ *     RAM cache with full seeking, zero segment stutter, zero 127.0.0.1
+ *     loopback proxy, zero portal, and zero HDD writes.
+ *   - Optional Full RAM mode (buffer_full_ram=true): pre-allocates one
+ *     TempNewHandle, downloads the full track into RAM, opens via 'hndl',
  *     and enables File > Save Movie... directly from RAM. */
 #ifndef MAC9TUBE_QT_STREAM_H
 #define MAC9TUBE_QT_STREAM_H
@@ -16,6 +15,7 @@
 #include <Multiverse.h>
 
 #include "net/net.h"
+#include "platform/macos9/net_ot.h"
 #include "yt_innertube.h"
 
 #include <stdbool.h>
@@ -27,7 +27,7 @@ void qt_stream_init(void);
 void qt_stream_quit(void);
 bool qt_stream_available(void);
 
-QtStream *qt_stream_new(WindowPtr win, AuNet *net);
+QtStream *qt_stream_new(WindowPtr win, AuNet *net, AuOtNet *ot);
 void qt_stream_free(QtStream *q);
 
 bool qt_stream_play(QtStream *q, const YtMediaInfo *info, bool want_video, int target_res, bool fullscreen,
@@ -45,6 +45,7 @@ bool qt_stream_event(QtStream *q, const EventRecord *ev);
 
 bool qt_stream_is_busy(const QtStream *q);
 bool qt_stream_is_downloading(const QtStream *q);
+bool qt_stream_needs_net(const QtStream *q);
 bool qt_stream_is_playing(const QtStream *q);
 bool qt_stream_consume_finished(QtStream *q);
 bool qt_stream_can_save(const QtStream *q);
