@@ -13,6 +13,7 @@
 #include "platform/macos9/entropy.h"
 #include "platform/macos9/net_ot.h"
 
+#include "local_proxy.h"
 #include "prefs.h"
 #include "qt_stream.h"
 #include "updater.h"
@@ -75,6 +76,7 @@ typedef struct App {
     AuOtNet *ot;
     AuNet *net;
     AuRootStore *roots;
+    LocalProxy *proxy;
     YtClient *yt;
 
     /* Window & Controls */
@@ -887,6 +889,7 @@ static void init_network(void)
     else
         snprintf(g_app.banner_msg, sizeof g_app.banner_msg, "Root store warning: %s", rerr);
 
+    g_app.proxy = local_proxy_new(g_app.ot, g_app.net);
     g_app.yt = yt_client_new(g_app.net);
 }
 
@@ -916,7 +919,7 @@ int main(void)
     if (!init_window())
         return 1;
 
-    g_app.qt = qt_stream_new(g_app.win, g_app.net);
+    g_app.qt = qt_stream_new(g_app.win, g_app.net, g_app.proxy);
     g_app.want_video = g_app.prefs.default_video;
     updater_init(g_app.net, &g_app.running, g_app.prefs.check_updates, set_banner);
     if (!qt_stream_available())
@@ -929,8 +932,10 @@ int main(void)
     g_app.active = true;
 
     while (g_app.running) {
-        bool fast = qt_stream_is_downloading(g_app.qt) || yt_client_busy(g_app.yt) || updater_busy();
-        bool hot = fast || qt_stream_is_busy(g_app.qt) || (g_app.net && au_net_active(g_app.net) > 0);
+        bool fast = qt_stream_is_downloading(g_app.qt) || local_proxy_busy(g_app.proxy) ||
+                    yt_client_busy(g_app.yt) || updater_busy() ||
+                    (g_app.net && au_net_active(g_app.net) > 0);
+        bool hot = fast || qt_stream_is_busy(g_app.qt);
         EventRecord ev;
         if (WaitNextEvent(everyEvent, &ev, fast ? 0L : (hot ? 1L : 8L), NULL)) {
             if (g_app.entropy)
@@ -983,6 +988,8 @@ int main(void)
             au_net_pump(g_app.net);
         if (g_app.ot)
             au_ot_net_idle(g_app.ot);
+        if (g_app.proxy)
+            local_proxy_idle(g_app.proxy);
         if (g_app.yt)
             yt_client_idle(g_app.yt);
         updater_idle();
@@ -995,6 +1002,7 @@ int main(void)
     updater_shutdown();
     qt_stream_free(g_app.qt);
     yt_client_free(g_app.yt);
+    local_proxy_free(g_app.proxy);
     if (g_app.net)
         au_net_free(g_app.net);
     if (g_app.roots)
