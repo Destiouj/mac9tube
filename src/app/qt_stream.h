@@ -43,6 +43,7 @@ bool qt_stream_event(QtStream *q, const EventRecord *ev);
 
 bool qt_stream_is_busy(const QtStream *q);
 bool qt_stream_is_playing(const QtStream *q);
+bool qt_stream_consume_finished(QtStream *q);
 bool qt_stream_can_save(const QtStream *q);
 void qt_stream_save_mov(QtStream *q, const char *suggested_title);
 

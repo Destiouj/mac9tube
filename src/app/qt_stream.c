@@ -33,6 +33,7 @@ typedef pascal OSErr (*QtNewMovieFromFileProc)(QtMovie *theMovie, short resRefNu
 typedef pascal void (*QtDisposeMovieProc)(QtMovie theMovie);
 typedef pascal void (*QtSetMovieGWorldProc)(QtMovie theMovie, CGrafPtr port, GDHandle gdh);
 typedef pascal void (*QtStopMovieProc)(QtMovie theMovie);
+typedef pascal Boolean (*QtIsMovieDoneProc)(QtMovie theMovie);
 typedef pascal void (*QtMoviesTaskProc)(QtMovie theMovie, long maxMilliSecsToUse);
 typedef pascal QtMC (*QtNewMovieControllerProc)(QtMovie theMovie, const Rect *movieRect, long someFlags);
 typedef pascal void (*QtDisposeMovieControllerProc)(QtMC mc);
@@ -57,6 +58,7 @@ static struct {
     QtDisposeMovieProc DisposeMovie;
     QtSetMovieGWorldProc SetMovieGWorld;
     QtStopMovieProc StopMovie;
+    QtIsMovieDoneProc IsMovieDone;
     QtMoviesTaskProc MoviesTask;
     QtNewMovieControllerProc NewMovieController;
     QtDisposeMovieControllerProc DisposeMovieController;
@@ -118,6 +120,7 @@ void qt_stream_init(void)
     QT.DisposeMovie = (QtDisposeMovieProc)find_sym(conn, (const unsigned char *)"\pDisposeMovie");
     QT.SetMovieGWorld = (QtSetMovieGWorldProc)find_sym(conn, (const unsigned char *)"\pSetMovieGWorld");
     QT.StopMovie = (QtStopMovieProc)find_sym(conn, (const unsigned char *)"\pStopMovie");
+    QT.IsMovieDone = (QtIsMovieDoneProc)find_sym(conn, (const unsigned char *)"\pIsMovieDone");
     QT.MoviesTask = (QtMoviesTaskProc)find_sym(conn, (const unsigned char *)"\pMoviesTask");
     QT.NewMovieController = (QtNewMovieControllerProc)find_sym(conn, (const unsigned char *)"\pNewMovieController");
     QT.DisposeMovieController =
@@ -178,6 +181,7 @@ struct QtStream {
     char *video_url;
     uint64_t video_expected;
     char video_label[24];
+    char stream_ua[128];
 
     /* Active HTTP transfer */
     AuHttpTransfer *xfer;
@@ -213,6 +217,8 @@ struct QtStream {
     QtMovie movie;
     QtMC mc;
     bool mc_visible;
+    bool movie_finished;
+    bool finished_reported;
 };
 
 static WindowPtr active_qt_win(const QtStream *q) { return q->fs_win ? q->fs_win : q->win; }
@@ -456,7 +462,7 @@ static void start_track_chunk(QtStream *q)
     rq.dest = AU_DEST_EMPTY;
     rq.mode = AU_MODE_NO_CORS;
     rq.no_cache = true;
-    au_headers_set(&rq.headers, "User-Agent", YT_IOS_UA);
+    au_headers_set(&rq.headers, "User-Agent", q->stream_ua[0] ? q->stream_ua : YT_IOS_UA);
 
     if (!q->no_range) {
         uint64_t off = q->track_written;
@@ -897,6 +903,9 @@ void qt_stream_stop(QtStream *q)
     q->pending_track_done = false;
     q->pending_fail = false;
     q->mc_visible = false;
+    q->movie_finished = false;
+    q->finished_reported = false;
+    q->stream_ua[0] = 0;
     q->status_msg[0] = 0;
     q->err_msg[0] = 0;
     inval_rect(q);
@@ -954,6 +963,7 @@ bool qt_stream_play(QtStream *q, const YtMediaInfo *info, bool want_video, int t
         q->video_url = au_strndup(vurl, strlen(vurl));
     q->video_expected = vlen;
     snprintf(q->video_label, sizeof q->video_label, "%s", vlabel ? vlabel : "");
+    snprintf(q->stream_ua, sizeof q->stream_ua, "%s", info->stream_ua[0] ? info->stream_ua : YT_IOS_UA);
 
     q->no_range = false;
     q->track_written = 0;
@@ -1024,6 +1034,8 @@ void qt_stream_idle(QtStream *q)
         QT.MCIdle(q->mc);
         if (q->movie && QT.MoviesTask)
             QT.MoviesTask(q->movie, 0);
+        if (q->movie && QT.IsMovieDone && !q->finished_reported && QT.IsMovieDone(q->movie))
+            q->movie_finished = true;
         SetPort(saved);
     }
 }
@@ -1202,6 +1214,15 @@ bool qt_stream_is_busy(const QtStream *q)
 }
 
 bool qt_stream_is_playing(const QtStream *q) { return q && q->state == ST_PLAYING; }
+
+bool qt_stream_consume_finished(QtStream *q)
+{
+    if (!q || !q->movie_finished || q->finished_reported)
+        return false;
+    q->movie_finished = false;
+    q->finished_reported = true;
+    return true;
+}
 
 bool qt_stream_can_save(const QtStream *q) { return q && q->state == ST_PLAYING && q->has_tmp_file; }
 

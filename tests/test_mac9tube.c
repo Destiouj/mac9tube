@@ -79,6 +79,52 @@ static void test_player_parse(void)
     yt_media_info_free(&info);
 }
 
+static void test_playlist_extract_and_parse(void)
+{
+    char pid[64];
+    CHECK(yt_extract_playlist_id("https://www.youtube.com/playlist?list=PLMC9KNkIncKtPzgY-5rmhvj7fax8fdxoj", pid,
+                                 sizeof pid) &&
+          strcmp(pid, "PLMC9KNkIncKtPzgY-5rmhvj7fax8fdxoj") == 0);
+    CHECK(yt_extract_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&index=2", pid,
+                                 sizeof pid) &&
+          strcmp(pid, "RDdQw4w9WgXcQ") == 0);
+    CHECK(yt_extract_playlist_id("PL1234567890abcdef", pid, sizeof pid) &&
+          strcmp(pid, "PL1234567890abcdef") == 0);
+    CHECK(!yt_extract_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ", pid, sizeof pid));
+    CHECK(!yt_extract_playlist_id("daft punk homework", pid, sizeof pid));
+
+    /* 2026 WEB lockupViewModel format */
+    const char *lockup =
+        "{\"contents\":{\"lockupViewModel\":{\"contentId\":\"dQw4w9WgXcQ\","
+        "\"contentType\":\"LOCKUP_CONTENT_TYPE_VIDEO\","
+        "\"contentImage\":{\"thumbnailViewModel\":{\"overlays\":[{\"thumbnailOverlayBadgeViewModel\":"
+        "{\"thumbnailBadges\":[{\"thumbnailBadgeViewModel\":{\"text\":\"3:33\"}}]}}]}},"
+        "\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"Never Gonna Give You Up\"},"
+        "\"metadata\":{\"contentMetadataViewModel\":{\"metadataRows\":[{\"metadataParts\":["
+        "{\"text\":{\"content\":\"Rick Astley\"}}]}]}}}}}}";
+    YtSearchResult r1;
+    yt_parse_playlist_json(lockup, strlen(lockup), &r1);
+    CHECK(r1.ok && r1.is_playlist && r1.count == 1);
+    CHECK(strcmp(r1.items[0].video_id, "dQw4w9WgXcQ") == 0);
+    CHECK(strcmp(r1.items[0].title, "Never Gonna Give You Up") == 0);
+    CHECK(strcmp(r1.items[0].author, "Rick Astley") == 0);
+    CHECK(strcmp(r1.items[0].duration, "3:33") == 0);
+
+    /* Classic playlistVideoRenderer format */
+    const char *classic =
+        "{\"contents\":{\"playlistVideoRenderer\":{\"videoId\":\"jNQXAC9IVRw\","
+        "\"title\":{\"runs\":[{\"text\":\"Me at the zoo\"}]},"
+        "\"shortBylineText\":{\"runs\":[{\"text\":\"jawed\"}]},"
+        "\"lengthText\":{\"simpleText\":\"0:19\"}}}}";
+    YtSearchResult r2;
+    yt_parse_playlist_json(classic, strlen(classic), &r2);
+    CHECK(r2.ok && r2.is_playlist && r2.count == 1);
+    CHECK(strcmp(r2.items[0].video_id, "jNQXAC9IVRw") == 0);
+    CHECK(strcmp(r2.items[0].title, "Me at the zoo") == 0);
+    CHECK(strcmp(r2.items[0].author, "jawed") == 0);
+    CHECK(strcmp(r2.items[0].duration, "0:19") == 0);
+}
+
 static void test_updater_parse(void)
 {
     CHECK(updater_compare_ver("0.1.6", "0.1.5") > 0);
@@ -110,6 +156,7 @@ int main(void)
     test_vid_extract();
     test_search_parse();
     test_player_parse();
+    test_playlist_extract_and_parse();
     test_updater_parse();
     printf("test_mac9tube: all checks passed\n");
     return 0;

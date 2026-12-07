@@ -11,7 +11,8 @@
 #include <stdint.h>
 
 #define YT_IOS_UA "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
-#define YT_MAX_RESULTS 20
+#define YT_ANDROID_UA "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
+#define YT_MAX_RESULTS 50
 #define YT_MAX_VID_FORMATS 6
 
 typedef struct YtVideoFmt {
@@ -33,6 +34,7 @@ typedef struct YtSearchItem {
 
 typedef struct YtSearchResult {
     bool ok;
+    bool is_playlist;
     char error[160];
     int count;
     YtSearchItem items[YT_MAX_RESULTS];
@@ -44,6 +46,7 @@ typedef struct YtMediaInfo {
     char video_id[16];
     char title[128];
     char author[64];
+    char stream_ua[128];
     uint32_t length_sec;
 
     /* Best direct M4A audio stream (itag 140 preferred, 139 fallback) */
@@ -70,8 +73,11 @@ const YtVideoFmt *yt_media_pick_video(const YtMediaInfo *info, int target_height
 typedef struct YtClient YtClient;
 
 /* Extracts an 11-character YouTube video ID from a URL or raw ID.
- * Returns false when input is a free-text search query. */
+ * Returns false when input is a free-text search query or playlist-only URL. */
 bool yt_extract_video_id(const char *input, char out_id[16]);
+
+/* Extracts a YouTube playlist ID (PL..., OLAK..., UU..., RD...) from a URL or raw ID. */
+bool yt_extract_playlist_id(const char *input, char out_list[64]);
 
 void yt_media_info_free(YtMediaInfo *info);
 
@@ -86,9 +92,13 @@ typedef void (*YtPlayerDoneFn)(void *ctx, YtMediaInfo *info);
 /* Starts an async YouTube search (WEB Innertube). Calls cb on completion. */
 bool yt_client_search(YtClient *yt, const char *query, YtSearchDoneFn cb, void *ctx);
 
-/* Starts an async YouTube player lookup (IOS Innertube). Transfers ownership
- * of *info strings to cb (caller must call yt_media_info_free(info)). */
-bool yt_client_resolve(YtClient *yt, const char *video_id, YtPlayerDoneFn cb, void *ctx);
+/* Starts an async YouTube playlist lookup (WEB Innertube browse). */
+bool yt_client_playlist(YtClient *yt, const char *playlist_id, YtSearchDoneFn cb, void *ctx);
+
+/* Starts an async YouTube player lookup. When prefer_muxed_360 is true, tries
+ * ANDROID (progressive muxed 360p itag 18) first and automatically falls back
+ * to IOS_PRODUCER if unavailable. */
+bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360, YtPlayerDoneFn cb, void *ctx);
 
 /* Call once per event-loop turn to fire deferred completion callbacks safely
  * outside au_net_pump(). */
@@ -96,6 +106,7 @@ void yt_client_idle(YtClient *yt);
 
 /* Host/unit-testable parsers. */
 void yt_parse_search_json(const char *json, size_t len, YtSearchResult *out);
+void yt_parse_playlist_json(const char *json, size_t len, YtSearchResult *out);
 void yt_parse_player_json(const char *video_id, const char *json, size_t len, YtMediaInfo *out);
 
 #endif

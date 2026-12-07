@@ -10,7 +10,7 @@
 enum {
     kResMenuID = 131,
     kPrefsW = 340,
-    kPrefsH = 200
+    kPrefsH = 224
 };
 
 static const int kResTable[5] = {144, 240, 360, 480, 720};
@@ -36,8 +36,9 @@ void prefs_defaults(Mac9Prefs *p)
     if (!p)
         return;
     p->default_video = false;
-    p->video_res = 240;
+    p->video_res = 360; /* 360p muxed (with audio) by default for stability */
     p->play_fullscreen = false;
+    p->auto_next = true;
     p->check_updates = true;
 }
 
@@ -81,6 +82,8 @@ void prefs_load(Mac9Prefs *p)
                 p->video_res = r;
         } else if (strncmp(line, "play_fullscreen=", 16) == 0) {
             p->play_fullscreen = atoi(line + 16) != 0;
+        } else if (strncmp(line, "auto_next=", 10) == 0) {
+            p->auto_next = atoi(line + 10) != 0;
         } else if (strncmp(line, "check_updates=", 14) == 0) {
             p->check_updates = atoi(line + 14) != 0;
         }
@@ -104,8 +107,10 @@ void prefs_save(const Mac9Prefs *p)
     if (FSpOpenDF(&spec, fsRdWrPerm, &ref) != noErr)
         return;
     char buf[256];
-    int n = snprintf(buf, sizeof buf, "default_video=%d\rvideo_res=%d\rplay_fullscreen=%d\rcheck_updates=%d\r",
-                     p->default_video ? 1 : 0, p->video_res, p->play_fullscreen ? 1 : 0, p->check_updates ? 1 : 0);
+    int n = snprintf(buf, sizeof buf,
+                     "default_video=%d\rvideo_res=%d\rplay_fullscreen=%d\rauto_next=%d\rcheck_updates=%d\r",
+                     p->default_video ? 1 : 0, p->video_res, p->play_fullscreen ? 1 : 0, p->auto_next ? 1 : 0,
+                     p->check_updates ? 1 : 0);
     if (n > 0) {
         long cnt = (long)n;
         SetFPos(ref, fsFromStart, 0);
@@ -124,6 +129,7 @@ static struct {
     ControlHandle chk_vid;
     ControlHandle pop_res;
     ControlHandle chk_fs;
+    ControlHandle chk_next;
     ControlHandle chk_upd;
     ControlHandle btn_ok;
     ControlHandle btn_cancel;
@@ -148,6 +154,7 @@ static void save_and_close(void)
         PW.prefs->default_video = GetControlValue(PW.chk_vid) != 0;
         PW.prefs->video_res = menu_item_to_res(GetControlValue(PW.pop_res));
         PW.prefs->play_fullscreen = GetControlValue(PW.chk_fs) != 0;
+        PW.prefs->auto_next = GetControlValue(PW.chk_next) != 0;
         PW.prefs->check_updates = GetControlValue(PW.chk_upd) != 0;
         prefs_save(PW.prefs);
     }
@@ -202,7 +209,12 @@ void prefs_win_open(Mac9Prefs *prefs, void (*on_changed)(void))
                            (prefs && prefs->play_fullscreen) ? 1 : 0, 0, 1, kAuControlCheckBoxAutoToggleProc, 0);
     EmbedControl(PW.chk_fs, PW.root);
 
-    Rect r_upd = {106, 18, 126, kPrefsW - 18};
+    Rect r_next = {104, 18, 124, kPrefsW - 18};
+    PW.chk_next = NewControl(PW.win, &r_next, (ConstStr255Param) "\pAuto-play next in playlist", true,
+                             (!prefs || prefs->auto_next) ? 1 : 0, 0, 1, kAuControlCheckBoxAutoToggleProc, 0);
+    EmbedControl(PW.chk_next, PW.root);
+
+    Rect r_upd = {130, 18, 150, kPrefsW - 18};
     PW.chk_upd = NewControl(PW.win, &r_upd, (ConstStr255Param) "\pCheck for updates on launch", true,
                             (!prefs || prefs->check_updates) ? 1 : 0, 0, 1, kAuControlCheckBoxAutoToggleProc, 0);
     EmbedControl(PW.chk_upd, PW.root);

@@ -68,6 +68,31 @@ bool yt_extract_video_id(const char *input, char out_id[16])
     return false;
 }
 
+bool yt_extract_playlist_id(const char *input, char out_list[64])
+{
+    if (!input || !out_list)
+        return false;
+    while (*input == ' ' || *input == '\t' || *input == '\r' || *input == '\n')
+        input++;
+    const char *p = strstr(input, "list=");
+    if (p && (p == input || p[-1] == '?' || p[-1] == '&')) {
+        p += 5;
+    } else if (strncmp(input, "PL", 2) == 0 || strncmp(input, "OLAK", 4) == 0 || strncmp(input, "UU", 2) == 0 ||
+               strncmp(input, "RD", 2) == 0) {
+        p = input;
+    } else {
+        return false;
+    }
+    size_t n = 0;
+    while (p[n] && is_vid_char(p[n]) && n + 1 < 64)
+        n++;
+    if (n < 10)
+        return false;
+    memcpy(out_list, p, n);
+    out_list[n] = 0;
+    return true;
+}
+
 void yt_media_info_free(YtMediaInfo *info)
 {
     if (!info)
@@ -421,7 +446,202 @@ void yt_parse_search_json(const char *json, size_t len, YtSearchResult *out)
     }
 
     if (out->count == 0) {
-        snprintf(out->error, sizeof out->error, "No YouTube results found");
+        snprintf(out->error, sizeof out->error, "No results found");
+        return;
+    }
+    out->ok = true;
+}
+
+static bool has_dup_vid(const YtSearchResult *out, const char *vid)
+{
+    for (int i = 0; i < out->count; i++) {
+        if (strcmp(out->items[i].video_id, vid) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool looks_like_duration(const char *s)
+{
+    if (!s || !s[0])
+        return false;
+    int colons = 0, digits = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == ':')
+            colons++;
+        else if (*p >= '0' && *p <= '9')
+            digits++;
+        else
+            return false;
+    }
+    return colons >= 1 && colons <= 2 && digits >= 3;
+}
+
+/* Parses YouTube WEB browse playlist JSON (supports both 2026 lockupViewModel
+ * and classic playlistVideoRenderer items). */
+void yt_parse_playlist_json(const char *json, size_t len, YtSearchResult *out)
+{
+    memset(out, 0, sizeof *out);
+    out->is_playlist = true;
+    if (!json || len == 0) {
+        snprintf(out->error, sizeof out->error, "Empty playlist response");
+        return;
+    }
+
+    /* Pass 1: 2026 WEB lockupViewModel items */
+    const char *needle = "\"lockupViewModel\"";
+    size_t nlen = strlen(needle);
+    size_t pos = 0;
+    while (pos + nlen < len && out->count < YT_MAX_RESULTS) {
+        const char *hit = NULL;
+        for (size_t i = pos; i + nlen <= len; i++) {
+            if (json[i] == '"' && memcmp(json + i, needle, nlen) == 0) {
+                hit = json + i;
+                break;
+            }
+        }
+        if (!hit)
+            break;
+        size_t p = skip_ws(json, (size_t)(hit - json) + nlen, len);
+        if (p >= len || json[p] != ':') {
+            pos = p;
+            continue;
+        }
+        p = skip_ws(json, p + 1, len);
+        size_t oend = skip_json_val(json, p, len);
+        if (!oend)
+            break;
+        pos = oend;
+
+        size_t vs = 0, ve = 0;
+        char ctype[48] = {0};
+        if (json_obj_get(json, p, oend, "contentType", &vs, &ve))
+            read_json_str_copy(json, vs, ve, ctype, sizeof ctype);
+        if (ctype[0] && strcmp(ctype, "LOCKUP_CONTENT_TYPE_VIDEO") != 0)
+            continue;
+
+        char vid[16] = {0};
+        if (!json_obj_get(json, p, oend, "contentId", &vs, &ve) ||
+            !read_json_str_copy(json, vs, ve, vid, sizeof vid) || strlen(vid) != 11 || has_dup_vid(out, vid))
+            continue;
+
+        YtSearchItem *it = &out->items[out->count];
+        memset(it, 0, sizeof *it);
+        snprintf(it->video_id, sizeof it->video_id, "%s", vid);
+
+        /* metadata.lockupMetadataViewModel.title.content + author */
+        size_t ms = 0, me = 0;
+        if (json_obj_get(json, p, oend, "metadata", &ms, &me)) {
+            size_t ls = 0, le = 0;
+            if (json_obj_get(json, ms, me, "lockupMetadataViewModel", &ls, &le)) {
+                size_t ts = 0, te = 0;
+                if (json_obj_get(json, ls, le, "title", &ts, &te)) {
+                    size_t cs = 0, ce = 0;
+                    if (json_obj_get(json, ts, te, "content", &cs, &ce))
+                        read_json_str_copy(json, cs, ce, it->title, sizeof it->title);
+                }
+                size_t m2s = 0, m2e = 0;
+                if (json_obj_get(json, ls, le, "metadata", &m2s, &m2e)) {
+                    size_t cms = 0, cme = 0;
+                    if (json_obj_get(json, m2s, m2e, "contentMetadataViewModel", &cms, &cme)) {
+                        size_t rs = 0, re = 0;
+                        if (json_obj_get(json, cms, cme, "metadataRows", &rs, &re)) {
+                            size_t rp = skip_ws(json, rs, re);
+                            if (rp < re && json[rp] == '[') {
+                                rp = skip_ws(json, rp + 1, re);
+                                size_t row_end = skip_json_val(json, rp, re);
+                                size_t ps = 0, pe = 0;
+                                if (row_end && json_obj_get(json, rp, row_end, "metadataParts", &ps, &pe)) {
+                                    size_t pp = skip_ws(json, ps, pe);
+                                    if (pp < pe && json[pp] == '[') {
+                                        pp = skip_ws(json, pp + 1, pe);
+                                        size_t part_end = skip_json_val(json, pp, pe);
+                                        size_t txs = 0, txe = 0, cs = 0, ce = 0;
+                                        if (part_end && json_obj_get(json, pp, part_end, "text", &txs, &txe) &&
+                                            json_obj_get(json, txs, txe, "content", &cs, &ce))
+                                            read_json_str_copy(json, cs, ce, it->author, sizeof it->author);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!it->title[0])
+            snprintf(it->title, sizeof it->title, "%s", vid);
+
+        /* Duration badge inside contentImage ("text":"5:22") */
+        size_t is = 0, ie = 0;
+        if (json_obj_get(json, p, oend, "contentImage", &is, &ie)) {
+            const char *tk = "\"text\"";
+            size_t tkl = 6;
+            for (size_t i = is; i + tkl < ie; i++) {
+                if (json[i] == '"' && memcmp(json + i, tk, tkl) == 0) {
+                    size_t q = skip_ws(json, i + tkl, ie);
+                    if (q < ie && json[q] == ':') {
+                        q = skip_ws(json, q + 1, ie);
+                        char dtmp[16] = {0};
+                        if (read_json_str_copy(json, q, ie, dtmp, sizeof dtmp) && looks_like_duration(dtmp)) {
+                            snprintf(it->duration, sizeof it->duration, "%s", dtmp);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out->count++;
+    }
+
+    /* Pass 2: Fallback for classic playlistVideoRenderer */
+    if (out->count == 0) {
+        const char *pn = "\"playlistVideoRenderer\"";
+        size_t pnl = strlen(pn);
+        pos = 0;
+        while (pos + pnl < len && out->count < YT_MAX_RESULTS) {
+            const char *hit = NULL;
+            for (size_t i = pos; i + pnl <= len; i++) {
+                if (json[i] == '"' && memcmp(json + i, pn, pnl) == 0) {
+                    hit = json + i;
+                    break;
+                }
+            }
+            if (!hit)
+                break;
+            size_t p = skip_ws(json, (size_t)(hit - json) + pnl, len);
+            if (p >= len || json[p] != ':') {
+                pos = p;
+                continue;
+            }
+            p = skip_ws(json, p + 1, len);
+            size_t oend = skip_json_val(json, p, len);
+            if (!oend)
+                break;
+            pos = oend;
+
+            size_t vs = 0, ve = 0;
+            char vid[16] = {0};
+            if (!json_obj_get(json, p, oend, "videoId", &vs, &ve) ||
+                !read_json_str_copy(json, vs, ve, vid, sizeof vid) || strlen(vid) != 11 || has_dup_vid(out, vid))
+                continue;
+
+            YtSearchItem *it = &out->items[out->count];
+            memset(it, 0, sizeof *it);
+            snprintf(it->video_id, sizeof it->video_id, "%s", vid);
+            if (json_obj_get(json, p, oend, "title", &vs, &ve))
+                yt_extract_text_obj(json, vs, ve, it->title, sizeof it->title);
+            if (!it->title[0])
+                snprintf(it->title, sizeof it->title, "%s", vid);
+            if (json_obj_get(json, p, oend, "shortBylineText", &vs, &ve))
+                yt_extract_text_obj(json, vs, ve, it->author, sizeof it->author);
+            if (json_obj_get(json, p, oend, "lengthText", &vs, &ve))
+                yt_extract_text_obj(json, vs, ve, it->duration, sizeof it->duration);
+            out->count++;
+        }
+    }
+
+    if (out->count == 0) {
+        snprintf(out->error, sizeof out->error, "No videos found in playlist");
         return;
     }
     out->ok = true;
@@ -648,7 +868,7 @@ void yt_parse_player_json(const char *video_id, const char *json, size_t len, Yt
 
 /* ---- Async HTTP client ---- */
 
-typedef enum { YT_OP_NONE = 0, YT_OP_SEARCH, YT_OP_PLAYER } YtOpKind;
+typedef enum { YT_OP_NONE = 0, YT_OP_SEARCH, YT_OP_PLAYLIST, YT_OP_PLAYER_ANDROID, YT_OP_PLAYER_IOS } YtOpKind;
 
 struct YtClient {
     AuNet *net;
@@ -657,6 +877,7 @@ struct YtClient {
     AuBuf resp;
     int http_status;
     char req_vid[16];
+    bool fallback_to_ios;
 
     bool pending_done;
     bool pending_fail;
@@ -706,6 +927,7 @@ void yt_client_cancel(YtClient *yt)
     au_buf_free(&yt->resp);
     yt->op = YT_OP_NONE;
     yt->http_status = 0;
+    yt->fallback_to_ios = false;
     yt->pending_done = false;
     yt->pending_fail = false;
     yt->err_msg[0] = 0;
@@ -827,30 +1049,75 @@ bool yt_client_search(YtClient *yt, const char *query, YtSearchDoneFn cb, void *
     return true;
 }
 
-bool yt_client_resolve(YtClient *yt, const char *video_id, YtPlayerDoneFn cb, void *ctx)
+bool yt_client_playlist(YtClient *yt, const char *playlist_id, YtSearchDoneFn cb, void *ctx)
 {
-    if (!yt || !yt->net || !video_id || strlen(video_id) != 11)
+    if (!yt || !yt->net || !playlist_id || !playlist_id[0])
         return false;
     yt_client_cancel(yt);
-    yt->op = YT_OP_PLAYER;
-    yt->player_cb = cb;
+    yt->op = YT_OP_PLAYLIST;
+    yt->search_cb = cb;
     yt->cb_ctx = ctx;
-    snprintf(yt->req_vid, sizeof yt->req_vid, "%s", video_id);
 
-    /* IOS_PRODUCER returns direct H.264 (avc1) + M4A (mp4a) URLs without
-     * PO-token 403 enforcement past 1 MB. */
+    char body[384];
+    int n = snprintf(body, sizeof body,
+                     "{\"browseId\":\"VL%s\",\"context\":{\"client\":{\"clientName\":\"WEB\","
+                     "\"clientVersion\":\"2.20260708.00.00\",\"hl\":\"en\",\"gl\":\"US\"}}}",
+                     playlist_id);
+    if (n <= 0 || (size_t)n >= sizeof body) {
+        yt_client_cancel(yt);
+        return false;
+    }
+    if (!start_post(yt, "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false", "Mozilla/5.0", "1",
+                    "2.20260708.00.00", body, (size_t)n)) {
+        yt_client_cancel(yt);
+        return false;
+    }
+    return true;
+}
+
+static bool start_player_ios(YtClient *yt, const char *video_id)
+{
+    yt->op = YT_OP_PLAYER_IOS;
+    yt->fallback_to_ios = false;
     char body[512];
     int n = snprintf(body, sizeof body,
                      "{\"videoId\":\"%s\",\"context\":{\"client\":{\"clientName\":\"IOS_PRODUCER\","
                      "\"clientVersion\":\"0.147.945\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\","
                      "\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}}}",
                      video_id);
-    if (n <= 0 || (size_t)n >= sizeof body) {
-        yt_client_cancel(yt);
+    if (n <= 0 || (size_t)n >= sizeof body)
         return false;
-    }
-    if (!start_post(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_IOS_UA, "92", "0.147.945",
-                    body, (size_t)n)) {
+    return start_post(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_IOS_UA, "92", "0.147.945",
+                      body, (size_t)n);
+}
+
+static bool start_player_android(YtClient *yt, const char *video_id)
+{
+    yt->op = YT_OP_PLAYER_ANDROID;
+    yt->fallback_to_ios = true;
+    char body[512];
+    int n = snprintf(body, sizeof body,
+                     "{\"videoId\":\"%s\",\"context\":{\"client\":{\"clientName\":\"ANDROID\","
+                     "\"clientVersion\":\"21.26.364\",\"osName\":\"Android\",\"osVersion\":\"11\","
+                     "\"androidSdkVersion\":30,\"hl\":\"en\",\"gl\":\"US\"}}}",
+                     video_id);
+    if (n <= 0 || (size_t)n >= sizeof body)
+        return false;
+    return start_post(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_ANDROID_UA, "3",
+                      "21.26.364", body, (size_t)n);
+}
+
+bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360, YtPlayerDoneFn cb, void *ctx)
+{
+    if (!yt || !yt->net || !video_id || strlen(video_id) != 11)
+        return false;
+    yt_client_cancel(yt);
+    yt->player_cb = cb;
+    yt->cb_ctx = ctx;
+    snprintf(yt->req_vid, sizeof yt->req_vid, "%s", video_id);
+
+    bool ok = prefer_muxed_360 ? start_player_android(yt, video_id) : start_player_ios(yt, video_id);
+    if (!ok) {
         yt_client_cancel(yt);
         return false;
     }
@@ -864,6 +1131,7 @@ void yt_client_idle(YtClient *yt)
 
     YtOpKind op = yt->op;
     bool failed = yt->pending_fail;
+    bool can_fb = yt->fallback_to_ios;
     char err[160];
     snprintf(err, sizeof err, "%s", yt->err_msg);
     YtSearchDoneFn scb = yt->search_cb;
@@ -875,28 +1143,71 @@ void yt_client_idle(YtClient *yt)
     AuBuf resp = yt->resp;
     au_buf_init(&yt->resp);
     yt->op = YT_OP_NONE;
+    yt->fallback_to_ios = false;
     yt->pending_done = false;
     yt->pending_fail = false;
     yt->err_msg[0] = 0;
+
+    if (op == YT_OP_PLAYER_ANDROID && can_fb) {
+        /* Check if ANDROID returned a usable muxed 360p itag 18 stream; if not
+         * (e.g. LOGIN_REQUIRED on music tracks), fall back cleanly to IOS_PRODUCER. */
+        YtMediaInfo info;
+        memset(&info, 0, sizeof info);
+        bool have_muxed = false;
+        if (!failed) {
+            yt_parse_player_json(vid, resp.data, resp.len, &info);
+            const YtVideoFmt *vf = yt_media_pick_video(&info, 360);
+            if (info.ok && vf && vf->is_muxed && vf->url && vf->url[0])
+                have_muxed = true;
+        }
+        au_buf_free(&resp);
+        if (have_muxed) {
+            snprintf(info.stream_ua, sizeof info.stream_ua, "%s", YT_ANDROID_UA);
+            yt->player_cb = NULL;
+            yt->cb_ctx = NULL;
+            if (pcb)
+                pcb(cctx, &info);
+            else
+                yt_media_info_free(&info);
+            return;
+        }
+        yt_media_info_free(&info);
+        if (start_player_ios(yt, vid))
+            return;
+        /* Fallback start failed */
+        yt->player_cb = NULL;
+        yt->cb_ctx = NULL;
+        if (pcb) {
+            memset(&info, 0, sizeof info);
+            snprintf(info.error, sizeof info.error, "Could not start fallback stream lookup");
+            pcb(cctx, &info);
+        }
+        return;
+    }
+
     yt->search_cb = NULL;
     yt->player_cb = NULL;
     yt->cb_ctx = NULL;
 
-    if (op == YT_OP_SEARCH && scb) {
+    if ((op == YT_OP_SEARCH || op == YT_OP_PLAYLIST) && scb) {
         YtSearchResult res;
         memset(&res, 0, sizeof res);
+        res.is_playlist = (op == YT_OP_PLAYLIST);
         if (failed)
-            snprintf(res.error, sizeof res.error, "%s", err[0] ? err : "Search failed");
+            snprintf(res.error, sizeof res.error, "%s", err[0] ? err : "Request failed");
+        else if (op == YT_OP_PLAYLIST)
+            yt_parse_playlist_json(resp.data, resp.len, &res);
         else
             yt_parse_search_json(resp.data, resp.len, &res);
         scb(cctx, &res);
-    } else if (op == YT_OP_PLAYER && pcb) {
+    } else if (op == YT_OP_PLAYER_IOS && pcb) {
         YtMediaInfo info;
         memset(&info, 0, sizeof info);
         if (failed)
             snprintf(info.error, sizeof info.error, "%s", err[0] ? err : "Player lookup failed");
         else
             yt_parse_player_json(vid, resp.data, resp.len, &info);
+        snprintf(info.stream_ua, sizeof info.stream_ua, "%s", YT_IOS_UA);
         pcb(cctx, &info);
     }
     au_buf_free(&resp);

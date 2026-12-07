@@ -31,25 +31,38 @@ enum {
     kWinW = 640,
     kWinH = 540,
     kRowH = 20,
-    kVisibleRows = 10,
+    kVisibleRows = 12,
 
     kMenuApple = 128,
     kMenuFile = 129,
     kMenuEdit = 130,
+    kMenuOptions = 132,
 
     kFileFocus = 1,
     kFileSave = 2,
-    kFileFullscreen = 3,
-    kFileStop = 5,
-    kFilePrefs = 6,
-    kFileUpdate = 7,
-    kFileQuit = 9,
+    kFileStop = 4,
+    kFilePrev = 5,
+    kFileNext = 6,
+    kFileFullscreen = 7,
+    kFilePrefs = 9,
+    kFileUpdate = 10,
+    kFileQuit = 12,
 
     kEditCut = 1,
     kEditCopy = 2,
     kEditPaste = 3,
     kEditClear = 4,
-    kEditSelectAll = 6
+    kEditSelectAll = 6,
+
+    kOptAudio = 1,
+    kOptVideo = 2,
+    kOpt144 = 4,
+    kOpt240 = 5,
+    kOpt360 = 6,
+    kOpt480 = 7,
+    kOpt720 = 8,
+    kOptFullscreen = 10,
+    kOptAutoNext = 11
 };
 
 typedef struct App {
@@ -68,11 +81,6 @@ typedef struct App {
     ControlHandle root_ctl;
     ControlHandle ctl_edit;
     ControlHandle ctl_go;
-    ControlHandle ctl_radio_audio;
-    ControlHandle ctl_radio_video;
-    ControlHandle ctl_prefs;
-    ControlHandle ctl_stop;
-    ControlHandle ctl_save;
     ControlHandle ctl_scroll;
 
     /* Preferences */
@@ -87,12 +95,14 @@ typedef struct App {
     bool want_video;
     bool last_can_save;
     bool last_busy;
-    bool buttons_synced;
+    bool menus_synced;
     YtSearchResult results;
     int selected_idx;
+    int playing_idx;
     int scroll_top;
     unsigned long last_click_tick;
     int last_click_idx;
+    char pending_play_vid[16];
 
     char now_title[128];
     char now_author[64];
@@ -143,47 +153,58 @@ static void inval_window_rect(const Rect *r)
 static void set_banner(const char *msg)
 {
     snprintf(g_app.banner_msg, sizeof g_app.banner_msg, "%s", msg ? msg : "");
-    Rect r = {296, 12, 316, kWinW - 12};
+    Rect r = {290, 12, 310, kWinW - 12};
     inval_window_rect(&r);
 }
 
-static void sync_buttons(void)
+static void sync_menus(void)
 {
     if (!g_app.win)
         return;
     bool can_save = qt_stream_can_save(g_app.qt);
     bool busy = yt_client_busy(g_app.yt) || qt_stream_is_busy(g_app.qt);
-    if (g_app.buttons_synced && can_save == g_app.last_can_save && busy == g_app.last_busy)
-        return;
-    g_app.buttons_synced = true;
+    bool has_prev = (g_app.playing_idx > 0 && g_app.playing_idx < g_app.results.count);
+    bool has_next = (g_app.playing_idx >= 0 && g_app.playing_idx + 1 < g_app.results.count);
+
+    g_app.menus_synced = true;
     g_app.last_can_save = can_save;
     g_app.last_busy = busy;
-    if (g_app.ctl_save) {
-        if (can_save)
-            ActivateControl(g_app.ctl_save);
-        else
-            DeactivateControl(g_app.ctl_save);
-    }
-    if (g_app.ctl_stop) {
-        if (busy)
-            ActivateControl(g_app.ctl_stop);
-        else
-            DeactivateControl(g_app.ctl_stop);
-    }
+
     MenuHandle fm = GetMenuHandle(kMenuFile);
     if (fm) {
         if (can_save)
             EnableItem(fm, kFileSave);
         else
             DisableItem(fm, kFileSave);
-        if (can_save && g_app.want_video)
-            EnableItem(fm, kFileFullscreen);
-        else
-            DisableItem(fm, kFileFullscreen);
         if (busy)
             EnableItem(fm, kFileStop);
         else
             DisableItem(fm, kFileStop);
+        if (has_prev)
+            EnableItem(fm, kFilePrev);
+        else
+            DisableItem(fm, kFilePrev);
+        if (has_next)
+            EnableItem(fm, kFileNext);
+        else
+            DisableItem(fm, kFileNext);
+        if (can_save && g_app.want_video)
+            EnableItem(fm, kFileFullscreen);
+        else
+            DisableItem(fm, kFileFullscreen);
+    }
+
+    MenuHandle om = GetMenuHandle(kMenuOptions);
+    if (om) {
+        CheckItem(om, kOptAudio, !g_app.want_video);
+        CheckItem(om, kOptVideo, g_app.want_video);
+        CheckItem(om, kOpt144, g_app.prefs.video_res == 144);
+        CheckItem(om, kOpt240, g_app.prefs.video_res == 240);
+        CheckItem(om, kOpt360, g_app.prefs.video_res == 360);
+        CheckItem(om, kOpt480, g_app.prefs.video_res == 480);
+        CheckItem(om, kOpt720, g_app.prefs.video_res == 720);
+        CheckItem(om, kOptFullscreen, g_app.prefs.play_fullscreen);
+        CheckItem(om, kOptAutoNext, g_app.prefs.auto_next);
     }
 }
 
@@ -204,13 +225,30 @@ static void update_scrollbar(void)
 
 /* ---- YouTube callbacks ---- */
 
+static void start_resolve_video(const char *vid, const char *hint_title, int idx);
+
+static void play_track_at(int idx)
+{
+    if (idx < 0 || idx >= g_app.results.count)
+        return;
+    g_app.selected_idx = idx;
+    if (idx < g_app.scroll_top)
+        g_app.scroll_top = idx;
+    else if (idx >= g_app.scroll_top + kVisibleRows)
+        g_app.scroll_top = idx - kVisibleRows + 1;
+    update_scrollbar();
+    inval_window_rect(&g_app.list_body_rect);
+    const YtSearchItem *it = &g_app.results.items[idx];
+    start_resolve_video(it->video_id, it->title, idx);
+}
+
 static void on_player_resolved(void *ctx, YtMediaInfo *info)
 {
     (void)ctx;
     if (!info->ok) {
-        set_banner(info->error[0] ? info->error : "Could not resolve YouTube video");
+        set_banner(info->error[0] ? info->error : "Could not load video.");
         yt_media_info_free(info);
-        sync_buttons();
+        sync_menus();
         return;
     }
 
@@ -221,17 +259,16 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
     char msg[160];
     if (g_app.want_video && (vf || info->video_url)) {
         const char *lbl = (vf && vf->label[0]) ? vf->label : (info->video_label[0] ? info->video_label : "MP4");
-        snprintf(msg, sizeof msg, "Streaming %s (%s) — %s", lbl, info->author[0] ? info->author : "YouTube",
-                 info->title);
+        snprintf(msg, sizeof msg, "Playing %s - %s", lbl, info->title);
     } else {
-        snprintf(msg, sizeof msg, "Streaming M4A (%s) — %s", info->author[0] ? info->author : "YouTube", info->title);
+        snprintf(msg, sizeof msg, "Playing M4A - %s", info->title);
     }
     set_banner(msg);
 
     qt_stream_play(g_app.qt, info, g_app.want_video, g_app.prefs.video_res, g_app.prefs.play_fullscreen,
                    &g_app.player_rect);
     yt_media_info_free(info);
-    sync_buttons();
+    sync_menus();
 }
 
 static void on_search_done(void *ctx, const YtSearchResult *res)
@@ -240,33 +277,53 @@ static void on_search_done(void *ctx, const YtSearchResult *res)
     if (!res->ok) {
         g_app.results.count = 0;
         g_app.selected_idx = -1;
+        g_app.playing_idx = -1;
         g_app.scroll_top = 0;
+        g_app.pending_play_vid[0] = 0;
         update_scrollbar();
         inval_window_rect(&g_app.list_rect);
-        set_banner(res->error[0] ? res->error : "YouTube search failed");
-        sync_buttons();
+        set_banner(res->error[0] ? res->error : "Search failed.");
+        sync_menus();
         return;
     }
 
     g_app.results = *res;
     g_app.selected_idx = res->count > 0 ? 0 : -1;
+    g_app.playing_idx = -1;
     g_app.scroll_top = 0;
     update_scrollbar();
     inval_window_rect(&g_app.list_rect);
 
+    if (res->is_playlist && res->count > 0) {
+        int start_idx = 0;
+        if (g_app.pending_play_vid[0]) {
+            for (int i = 0; i < res->count; i++) {
+                if (strcmp(res->items[i].video_id, g_app.pending_play_vid) == 0) {
+                    start_idx = i;
+                    break;
+                }
+            }
+        }
+        g_app.pending_play_vid[0] = 0;
+        play_track_at(start_idx);
+        return;
+    }
+    g_app.pending_play_vid[0] = 0;
+
     char msg[128];
-    snprintf(msg, sizeof msg, "Found %d videos — double-click any track to stream.", res->count);
+    snprintf(msg, sizeof msg, "%d results.", res->count);
     set_banner(msg);
-    sync_buttons();
+    sync_menus();
 }
 
-static void start_resolve_video(const char *vid, const char *hint_title)
+static void start_resolve_video(const char *vid, const char *hint_title, int idx)
 {
     if (!g_app.yt) {
-        set_banner("Open Transport networking is unavailable.");
+        set_banner("Network unavailable.");
         return;
     }
     qt_stream_stop(g_app.qt);
+    g_app.playing_idx = idx;
     if (hint_title && hint_title[0])
         snprintf(g_app.now_title, sizeof g_app.now_title, "%s", hint_title);
     else
@@ -274,12 +331,13 @@ static void start_resolve_video(const char *vid, const char *hint_title)
     g_app.now_author[0] = 0;
 
     char msg[128];
-    snprintf(msg, sizeof msg, "Resolving YouTube stream (%s)...", vid);
+    snprintf(msg, sizeof msg, "Loading %s...", g_app.now_title);
     set_banner(msg);
 
-    if (!yt_client_resolve(g_app.yt, vid, on_player_resolved, NULL))
-        set_banner("Could not start YouTube player request.");
-    sync_buttons();
+    bool prefer_muxed_360 = (g_app.want_video && g_app.prefs.video_res == 360);
+    if (!yt_client_resolve(g_app.yt, vid, prefer_muxed_360, on_player_resolved, NULL))
+        set_banner("Could not start request.");
+    sync_menus();
 }
 
 static void get_edit_text(char *out, size_t cap)
@@ -308,26 +366,37 @@ static void trigger_go(void)
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
         p++;
     if (!p[0]) {
-        set_banner("Enter a YouTube search query or paste a YouTube URL.");
+        set_banner("Enter a search, video URL, or playlist URL.");
         return;
     }
     if (!g_app.yt) {
-        set_banner("Open Transport networking is unavailable.");
+        set_banner("Network unavailable.");
+        return;
+    }
+
+    char list_id[64];
+    if (yt_extract_playlist_id(p, list_id, sizeof list_id)) {
+        g_app.pending_play_vid[0] = 0;
+        yt_extract_video_id(p, g_app.pending_play_vid);
+        set_banner("Loading playlist...");
+        if (!yt_client_playlist(g_app.yt, list_id, on_search_done, NULL))
+            set_banner("Could not load playlist.");
+        sync_menus();
         return;
     }
 
     char vid[16];
     if (yt_extract_video_id(p, vid)) {
-        start_resolve_video(vid, NULL);
+        start_resolve_video(vid, NULL, -1);
         return;
     }
 
     char msg[128];
-    snprintf(msg, sizeof msg, "Searching YouTube for \"%s\"...", p);
+    snprintf(msg, sizeof msg, "Searching \"%s\"...", p);
     set_banner(msg);
     if (!yt_client_search(g_app.yt, p, on_search_done, NULL))
-        set_banner("Could not start YouTube search.");
-    sync_buttons();
+        set_banner("Could not start search.");
+    sync_menus();
 }
 
 static void do_stop(void)
@@ -335,7 +404,7 @@ static void do_stop(void)
     yt_client_cancel(g_app.yt);
     qt_stream_stop(g_app.qt);
     set_banner("Stopped.");
-    sync_buttons();
+    sync_menus();
 }
 
 /* ---- EditText Clipboard helpers ---- */
@@ -432,7 +501,7 @@ static void draw_results_list(void)
 
     if (g_app.results.count == 0) {
         RGBForeColor(&gray);
-        draw_truncated("Type a search query or paste a YouTube URL above, then press Return.",
+        draw_truncated("Search, paste a video URL, or paste a playlist URL above.",
                        (short)(g_app.list_body_rect.left + 12), (short)(g_app.list_body_rect.top + 24),
                        (short)(g_app.list_body_rect.right - g_app.list_body_rect.left - 24));
     } else {
@@ -493,18 +562,12 @@ static void draw_window(void)
     GetWindowPortBounds(g_app.win, &all);
     EraseRect(&all);
 
-    /* Top label */
+    /* Status / Now Playing line */
     TextFont(3);
     TextSize(10);
-    TextFace(bold);
-    ForeColor(blackColor);
-    MoveTo(14, 22);
-    DrawString((ConstStr255Param) "\pYouTube Search or URL:");
-
-    /* Banner / Now Playing line */
     TextFace(0);
-    MoveTo(14, 310);
-    draw_truncated(g_app.banner_msg[0] ? g_app.banner_msg : "Ready.", 14, 310, kWinW - 28);
+    ForeColor(blackColor);
+    draw_truncated(g_app.banner_msg[0] ? g_app.banner_msg : "Ready.", 14, 304, kWinW - 28);
 
     UpdateControls(g_app.win, g_app.win->visRgn);
     draw_results_list();
@@ -518,10 +581,7 @@ static void draw_window(void)
 static void on_prefs_changed(void)
 {
     g_app.want_video = g_app.prefs.default_video;
-    if (g_app.ctl_radio_audio)
-        SetControlValue(g_app.ctl_radio_audio, g_app.want_video ? 0 : 1);
-    if (g_app.ctl_radio_video)
-        SetControlValue(g_app.ctl_radio_video, g_app.want_video ? 1 : 0);
+    sync_menus();
 
     char msg[96];
     snprintf(msg, sizeof msg, "%s %dp%s", g_app.want_video ? "Video" : "Audio", g_app.prefs.video_res,
@@ -559,11 +619,19 @@ static void handle_menu(long choice)
         case kFileSave:
             qt_stream_save_mov(g_app.qt, g_app.now_title);
             break;
-        case kFileFullscreen:
-            qt_stream_set_fullscreen(g_app.qt, !qt_stream_is_fullscreen(g_app.qt));
-            break;
         case kFileStop:
             do_stop();
+            break;
+        case kFilePrev:
+            if (g_app.playing_idx > 0)
+                play_track_at(g_app.playing_idx - 1);
+            break;
+        case kFileNext:
+            if (g_app.playing_idx >= 0 && g_app.playing_idx + 1 < g_app.results.count)
+                play_track_at(g_app.playing_idx + 1);
+            break;
+        case kFileFullscreen:
+            qt_stream_set_fullscreen(g_app.qt, !qt_stream_is_fullscreen(g_app.qt));
             break;
         case kFilePrefs:
             prefs_win_open(&g_app.prefs, on_prefs_changed);
@@ -579,6 +647,44 @@ static void handle_menu(long choice)
         }
     } else if (menu == kMenuEdit) {
         edit_cmd(item);
+    } else if (menu == kMenuOptions) {
+        bool changed = true;
+        switch (item) {
+        case kOptAudio:
+            g_app.prefs.default_video = false;
+            break;
+        case kOptVideo:
+            g_app.prefs.default_video = true;
+            break;
+        case kOpt144:
+            g_app.prefs.video_res = 144;
+            break;
+        case kOpt240:
+            g_app.prefs.video_res = 240;
+            break;
+        case kOpt360:
+            g_app.prefs.video_res = 360;
+            break;
+        case kOpt480:
+            g_app.prefs.video_res = 480;
+            break;
+        case kOpt720:
+            g_app.prefs.video_res = 720;
+            break;
+        case kOptFullscreen:
+            g_app.prefs.play_fullscreen = !g_app.prefs.play_fullscreen;
+            break;
+        case kOptAutoNext:
+            g_app.prefs.auto_next = !g_app.prefs.auto_next;
+            break;
+        default:
+            changed = false;
+            break;
+        }
+        if (changed) {
+            prefs_save(&g_app.prefs);
+            on_prefs_changed();
+        }
     }
     HiliteMenu(0);
 }
@@ -611,7 +717,7 @@ static void handle_mouse_down(EventRecord *ev)
     WindowPtr hit_win = NULL;
     short part = FindWindow(ev->where, &hit_win);
     if (part == inMenuBar) {
-        sync_buttons();
+        sync_menus();
         handle_menu(MenuSelect(ev->where));
         return;
     }
@@ -666,23 +772,8 @@ static void handle_mouse_down(EventRecord *ev)
             DisposeControlActionUPP(upp);
         } else {
             if (HandleControlClick(ctl, pt, ev->modifiers, (ControlActionUPP)-1)) {
-                if (ctl == g_app.ctl_go) {
+                if (ctl == g_app.ctl_go)
                     trigger_go();
-                } else if (ctl == g_app.ctl_radio_audio) {
-                    g_app.want_video = false;
-                    SetControlValue(g_app.ctl_radio_audio, 1);
-                    SetControlValue(g_app.ctl_radio_video, 0);
-                } else if (ctl == g_app.ctl_radio_video) {
-                    g_app.want_video = true;
-                    SetControlValue(g_app.ctl_radio_audio, 0);
-                    SetControlValue(g_app.ctl_radio_video, 1);
-                } else if (ctl == g_app.ctl_prefs) {
-                    prefs_win_open(&g_app.prefs, on_prefs_changed);
-                } else if (ctl == g_app.ctl_stop) {
-                    do_stop();
-                } else if (ctl == g_app.ctl_save) {
-                    qt_stream_save_mov(g_app.qt, g_app.now_title);
-                }
             }
         }
         SetPort(saved);
@@ -699,10 +790,8 @@ static void handle_mouse_down(EventRecord *ev)
             g_app.last_click_idx = idx;
             g_app.last_click_tick = now;
             inval_window_rect(&g_app.list_body_rect);
-            if (dbl) {
-                const YtSearchItem *it = &g_app.results.items[idx];
-                start_resolve_video(it->video_id, it->title);
-            }
+            if (dbl)
+                play_track_at(idx);
         }
     }
     SetPort(saved);
@@ -713,7 +802,7 @@ static void handle_key_down(const EventRecord *ev)
     unsigned char ch = (unsigned char)(ev->message & charCodeMask);
     SInt16 keycode = (SInt16)((ev->message >> 8) & 0xFF);
     if (ev->modifiers & cmdKey) {
-        sync_buttons();
+        sync_menus();
         handle_menu(MenuKey((short)ch));
         return;
     }
@@ -751,44 +840,25 @@ static bool init_window(void)
     SetThemeWindowBackground(g_app.win, kAuThemeBrushDialogBackgroundActive, false);
     CreateRootControl(g_app.win, &g_app.root_ctl);
 
-    Rect r_edit = {30, 14, 50, 520};
+    Rect r_edit = {14, 14, 34, 552};
     g_app.ctl_edit = NewControl(g_app.win, &r_edit, (ConstStr255Param) "\p", true, 0, 0, 0, kAuControlEditTextProc, 0);
 
-    Rect r_go = {29, 530, 51, kWinW - 14};
+    Rect r_go = {13, 560, 35, kWinW - 14};
     g_app.ctl_go = NewControl(g_app.win, &r_go, (ConstStr255Param) "\pGo", true, 0, 0, 0, kAuControlPushButtonProc, 0);
     Boolean is_def = true;
     SetControlData(g_app.ctl_go, 0, kAuControlPushButtonDefaultTag, sizeof is_def, (Ptr)&is_def);
 
-    Rect r_aud = {60, 14, 78, 150};
-    g_app.ctl_radio_audio =
-        NewControl(g_app.win, &r_aud, (ConstStr255Param) "\pAudio (M4A)", true, 1, 0, 1, kAuControlRadioButtonProc, 0);
-
-    Rect r_vid = {60, 152, 78, 326};
-    g_app.ctl_radio_video = NewControl(g_app.win, &r_vid, (ConstStr255Param) "\pVideo (MP4 + Audio)", true, 0, 0, 1,
-                                       kAuControlRadioButtonProc, 0);
-
-    Rect r_prefs = {58, 344, 79, 420};
-    g_app.ctl_prefs =
-        NewControl(g_app.win, &r_prefs, (ConstStr255Param) "\pPrefs...", true, 0, 0, 0, kAuControlPushButtonProc, 0);
-
-    Rect r_stop = {58, 428, 79, 514};
-    g_app.ctl_stop =
-        NewControl(g_app.win, &r_stop, (ConstStr255Param) "\pStop", true, 0, 0, 0, kAuControlPushButtonProc, 0);
-
-    Rect r_save = {58, 522, 79, kWinW - 14};
-    g_app.ctl_save =
-        NewControl(g_app.win, &r_save, (ConstStr255Param) "\pSave .mov...", true, 0, 0, 0, kAuControlPushButtonProc, 0);
-
-    SetRect(&g_app.list_rect, 14, 88, kWinW - 14, 88 + kVisibleRows * kRowH + 2);
+    SetRect(&g_app.list_rect, 14, 44, kWinW - 14, 44 + kVisibleRows * kRowH + 2);
     SetRect(&g_app.list_body_rect, g_app.list_rect.left, g_app.list_rect.top, (short)(g_app.list_rect.right - 16),
             g_app.list_rect.bottom);
     Rect r_sb = {g_app.list_rect.top, (short)(g_app.list_rect.right - 16), g_app.list_rect.bottom,
                  g_app.list_rect.right};
     g_app.ctl_scroll = NewControl(g_app.win, &r_sb, (ConstStr255Param) "\p", true, 0, 0, 0, scrollBarProc, 0);
 
-    SetRect(&g_app.player_rect, 14, 318, kWinW - 14, kWinH - 14);
+    SetRect(&g_app.player_rect, 14, 312, kWinW - 14, kWinH - 14);
 
     g_app.selected_idx = -1;
+    g_app.playing_idx = -1;
     g_app.last_click_idx = -1;
     SetKeyboardFocus(g_app.win, g_app.ctl_edit, kAuControlEditTextPart);
     return true;
@@ -843,16 +913,12 @@ int main(void)
 
     g_app.qt = qt_stream_new(g_app.win, g_app.net);
     g_app.want_video = g_app.prefs.default_video;
-    if (g_app.ctl_radio_audio)
-        SetControlValue(g_app.ctl_radio_audio, g_app.want_video ? 0 : 1);
-    if (g_app.ctl_radio_video)
-        SetControlValue(g_app.ctl_radio_video, g_app.want_video ? 1 : 0);
     updater_init(g_app.net, &g_app.running, g_app.prefs.check_updates, set_banner);
     if (!qt_stream_available())
         set_banner("QuickTime 6 not found.");
     else if (!g_app.banner_msg[0])
         set_banner("Ready.");
-    sync_buttons();
+    sync_menus();
 
     g_app.running = true;
     g_app.active = true;
@@ -907,12 +973,17 @@ int main(void)
             au_ot_net_idle(g_app.ot);
         if (g_app.yt)
             yt_client_idle(g_app.yt);
-        if (g_app.qt)
+        if (g_app.qt) {
             qt_stream_idle(g_app.qt);
+            if (qt_stream_consume_finished(g_app.qt) && g_app.prefs.auto_next && g_app.playing_idx >= 0 &&
+                g_app.playing_idx + 1 < g_app.results.count) {
+                play_track_at(g_app.playing_idx + 1);
+            }
+        }
         updater_idle();
         if (g_app.win && g_app.active && !prefs_win_is_open() && !qt_stream_is_fullscreen(g_app.qt))
             IdleControls(g_app.win);
-        sync_buttons();
+        sync_menus();
     }
 
     prefs_win_close();

@@ -26,7 +26,7 @@ resource 'SIZE' (-1) {
 };
 
 resource 'MBAR' (128) {
-	{ 128, 129, 130 }
+	{ 128, 129, 130, 132 }
 };
 
 resource 'MENU' (128) {
@@ -40,11 +40,14 @@ resource 'MENU' (128) {
 resource 'MENU' (129) {
 	129, textMenuProc, allEnabled, enabled, "File",
 	{
-		"Focus Search / URL", noIcon, "L", noMark, plain;
-		"Save Movie As...", noIcon, "S", noMark, plain;
-		"Toggle Fullscreen", noIcon, "F", noMark, plain;
+		"Search / URL...", noIcon, "L", noMark, plain;
+		"Save Movie...", noIcon, "S", noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
-		"Stop Playback", noIcon, ".", noMark, plain;
+		"Stop", noIcon, ".", noMark, plain;
+		"Previous Track", noIcon, "[", noMark, plain;
+		"Next Track", noIcon, "]", noMark, plain;
+		"Fullscreen", noIcon, "F", noMark, plain;
+		"-", noIcon, noKey, noMark, plain;
 		"Preferences...", noIcon, ",", noMark, plain;
 		"Check for Updates...", noIcon, "U", noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
@@ -70,9 +73,27 @@ resource 'MENU' (131) {
 	{
 		"144p", noIcon, noKey, noMark, plain;
 		"240p", noIcon, noKey, noMark, plain;
-		"360p", noIcon, noKey, noMark, plain;
+		"360p (Muxed)", noIcon, noKey, noMark, plain;
 		"480p", noIcon, noKey, noMark, plain;
 		"720p", noIcon, noKey, noMark, plain
+	}
+};
+
+/* 132: Options menu in menu bar */
+resource 'MENU' (132) {
+	132, textMenuProc, allEnabled, enabled, "Options",
+	{
+		"Audio Only (M4A)", noIcon, noKey, noMark, plain;
+		"Video (MP4)", noIcon, noKey, noMark, plain;
+		"-", noIcon, noKey, noMark, plain;
+		"144p", noIcon, noKey, noMark, plain;
+		"240p", noIcon, noKey, noMark, plain;
+		"360p (Muxed)", noIcon, noKey, noMark, plain;
+		"480p", noIcon, noKey, noMark, plain;
+		"720p", noIcon, noKey, noMark, plain;
+		"-", noIcon, noKey, noMark, plain;
+		"Fullscreen Video", noIcon, noKey, noMark, plain;
+		"Auto-Play Next", noIcon, noKey, noMark, plain
 	}
 };
 

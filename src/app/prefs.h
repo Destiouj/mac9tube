@@ -7,8 +7,9 @@
 
 typedef struct Mac9Prefs {
     bool default_video;   /* false = Audio (M4A), true = Video (MP4) */
-    int video_res;        /* 144, 240, 360, 480, or 720 */
+    int video_res;        /* 144, 240, 360 (muxed default), 480, or 720 */
     bool play_fullscreen; /* open video in fullscreen window */
+    bool auto_next;       /* auto-play next track in playlist */
     bool check_updates;   /* check GitHub Releases on launch */
 } Mac9Prefs;
 
