@@ -330,6 +330,7 @@ struct QtStream {
     uint64_t chunk_start;
     uint64_t status_kb;
     int range_jumps;
+    int net_retries;
 
     /* Staging RAM handle for active download (always pre-allocated to exact/slack size) */
     Handle dl_hdl;
@@ -612,6 +613,7 @@ static void cb_data(void *ctx, AuHttpTransfer *t, const void *data, size_t len)
     QtStream *q = ctx;
     if (!q || t != q->xfer || q->pending_fail || q->pending_phase_done || q->pending_range_jump || len == 0)
         return;
+    q->net_retries = 0;
 
     /* 1. Probing moov / sidx */
     if (q->state == ST_INIT_PROBE) {
@@ -715,6 +717,11 @@ static void cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
     if (q->pending_fail || q->pending_phase_done || q->pending_range_jump)
         return;
     if (err != AU_NET_OK) {
+        if ((err == AU_NET_ERR_RESET || err == AU_NET_ERR_TIMEOUT) && !q->no_range && q->net_retries < 3) {
+            q->net_retries++;
+            q->pending_next_chunk = true;
+            return;
+        }
         snprintf(q->err_msg, sizeof q->err_msg, "Network error: %s", au_net_error_name(err));
         q->pending_fail = true;
         return;
@@ -1755,6 +1762,7 @@ bool qt_stream_play(QtStream *q, const YtMediaInfo *info, bool want_video, int t
     q->track_written = 0;
     q->chunk_start = 0;
     q->range_jumps = 0;
+    q->net_retries = 0;
     q->probe_video_phase = false;
     set_status(q, "Connecting...");
 
