@@ -82,16 +82,14 @@ static void test_player_parse(void)
 static void test_playlist_extract_and_parse(void)
 {
     char pid[64];
-    CHECK(yt_extract_playlist_id("https://www.youtube.com/playlist?list=PLMC9KNkIncKtPzgY-5rmhvj7fax8fdxoj", pid,
-                                 sizeof pid) &&
+    CHECK(yt_extract_playlist_id("https://www.youtube.com/playlist?list=PLMC9KNkIncKtPzgY-5rmhvj7fax8fdxoj", pid) &&
           strcmp(pid, "PLMC9KNkIncKtPzgY-5rmhvj7fax8fdxoj") == 0);
-    CHECK(yt_extract_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&index=2", pid,
-                                 sizeof pid) &&
+    CHECK(yt_extract_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&index=2", pid) &&
           strcmp(pid, "RDdQw4w9WgXcQ") == 0);
-    CHECK(yt_extract_playlist_id("PL1234567890abcdef", pid, sizeof pid) &&
+    CHECK(yt_extract_playlist_id("PL1234567890abcdef", pid) &&
           strcmp(pid, "PL1234567890abcdef") == 0);
-    CHECK(!yt_extract_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ", pid, sizeof pid));
-    CHECK(!yt_extract_playlist_id("daft punk homework", pid, sizeof pid));
+    CHECK(!yt_extract_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ", pid));
+    CHECK(!yt_extract_playlist_id("daft punk homework", pid));
 
     /* 2026 WEB lockupViewModel format */
     const char *lockup =

@@ -375,7 +375,7 @@ static void trigger_go(void)
     }
 
     char list_id[64];
-    if (yt_extract_playlist_id(p, list_id, sizeof list_id)) {
+    if (yt_extract_playlist_id(p, list_id)) {
         g_app.pending_play_vid[0] = 0;
         yt_extract_video_id(p, g_app.pending_play_vid);
         set_banner("Loading playlist...");
