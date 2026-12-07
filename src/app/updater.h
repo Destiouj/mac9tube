@@ -26,6 +26,7 @@ typedef struct UpRelease {
 /* Portable semver comparison and GitHub release JSON/redirect parsers (host-testable). */
 int updater_compare_ver(const char *a, const char *b);
 bool updater_parse_github_release(const char *json, size_t len, UpRelease *out);
+int updater_parse_github_releases(const char *json, size_t len, UpRelease *out, int max_out);
 bool updater_parse_redirect_tag(const char *final_url, UpRelease *out);
 
 #ifdef MAC9TUBE_MACOS9
@@ -34,6 +35,7 @@ bool updater_parse_redirect_tag(const char *final_url, UpRelease *out);
 void updater_init(AuNet *net, bool *running_flag, bool auto_check, void (*status_cb)(const char *msg));
 void updater_shutdown(void);
 void updater_check_now(void);
+void updater_open_versions(void);
 void updater_idle(void);
 bool updater_busy(void);
 bool updater_handle_event(EventRecord *ev);

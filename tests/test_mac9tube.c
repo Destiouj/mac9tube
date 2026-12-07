@@ -148,6 +148,17 @@ static void test_updater_parse(void)
     CHECK(updater_parse_redirect_tag("https://github.com/Destiouj/mac9tube/releases/tag/v0.1.9", &red));
     CHECK(strcmp(red.version, "0.1.9") == 0);
     CHECK(strcmp(red.url, "https://github.com/Destiouj/mac9tube/releases/download/v0.1.9/Mac9Tube-0.1.9.app.bin") == 0);
+
+    const char *gh_list =
+        "[{\"tag_name\":\"v0.1.11\",\"assets\":[{\"name\":\"Mac9Tube-0.1.11.app.bin\",\"size\":1200000,"
+        "\"browser_download_url\":\"https://github.com/Destiouj/mac9tube/releases/download/v0.1.11/Mac9Tube-0.1.11.app.bin\"}]},"
+        "{\"tag_name\":\"v0.1.10\",\"assets\":[{\"name\":\"Mac9Tube-0.1.10.app.bin\",\"size\":1150000,"
+        "\"browser_download_url\":\"https://github.com/Destiouj/mac9tube/releases/download/v0.1.10/Mac9Tube-0.1.10.app.bin\"}]}]";
+    UpRelease list[4];
+    int nrel = updater_parse_github_releases(gh_list, strlen(gh_list), list, 4);
+    CHECK(nrel == 2);
+    CHECK(strcmp(list[0].version, "0.1.11") == 0 && list[0].size == 1200000);
+    CHECK(strcmp(list[1].version, "0.1.10") == 0 && list[1].size == 1150000);
 }
 
 static void test_local_proxy_parse(void)

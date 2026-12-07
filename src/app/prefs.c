@@ -1,5 +1,6 @@
 /* Persistent preferences and native Mac OS 9 Appearance Preferences window. */
 #include "prefs.h"
+#include "updater.h"
 
 #include "platform/macos9/appearance.h"
 
@@ -136,6 +137,7 @@ static struct {
     ControlHandle chk_next;
     ControlHandle chk_ram;
     ControlHandle chk_upd;
+    ControlHandle btn_versions;
     ControlHandle btn_ok;
     ControlHandle btn_cancel;
     Mac9Prefs *prefs;
@@ -230,6 +232,11 @@ void prefs_win_open(Mac9Prefs *prefs, void (*on_changed)(void))
                             (!prefs || prefs->check_updates) ? 1 : 0, 0, 1, kAuControlCheckBoxAutoToggleProc, 0);
     EmbedControl(PW.chk_upd, PW.root);
 
+    Rect r_ver = {kPrefsH - 36, 16, kPrefsH - 16, 108};
+    PW.btn_versions = NewControl(PW.win, &r_ver, (ConstStr255Param) "\pVersions...", true, 0, 0, 0,
+                                 kAuControlPushButtonProc, 0);
+    EmbedControl(PW.btn_versions, PW.root);
+
     Rect r_cancel = {kPrefsH - 36, kPrefsW - 186, kPrefsH - 16, kPrefsW - 106};
     PW.btn_cancel = NewControl(PW.win, &r_cancel, (ConstStr255Param) "\pCancel", true, 0, 0, 0,
                                kAuControlPushButtonProc, 0);
@@ -318,6 +325,12 @@ bool prefs_win_handle_event(EventRecord *ev)
             ControlHandle c = FindControlUnderMouse(pt, PW.win, &cp);
             if (c && c != PW.root && cp) {
                 if (HandleControlClick(c, pt, ev->modifiers, (ControlActionUPP)-1)) {
+                    if (c == PW.btn_versions) {
+                        SetPort(saved);
+                        prefs_win_close();
+                        updater_open_versions();
+                        return true;
+                    }
                     if (c == PW.btn_ok) {
                         SetPort(saved);
                         save_and_close();

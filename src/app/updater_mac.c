@@ -10,10 +10,12 @@
 #include <string.h>
 
 #define GH_API_LATEST_URL "https://api.github.com/repos/" MAC9TUBE_GITHUB_REPO "/releases/latest"
+#define GH_API_LIST_URL "https://api.github.com/repos/" MAC9TUBE_GITHUB_REPO "/releases?per_page=20"
 #define GH_WEB_LATEST_URL "https://github.com/" MAC9TUBE_GITHUB_REPO "/releases/latest"
 #define MAX_API_JSON (256u * 1024u)
+#define MAX_VER_LIST 16
 
-typedef enum { UP_IDLE = 0, UP_CHECK_API, UP_CHECK_WEB, UP_DOWNLOADING } UpState;
+typedef enum { UP_IDLE = 0, UP_CHECK_API, UP_CHECK_WEB, UP_LIST_API, UP_DOWNLOADING } UpState;
 
 static struct {
     AuNet *net;
@@ -49,11 +51,25 @@ static struct {
     bool pending_fallback_web;
     bool pending_prompt;
     bool pending_uptodate;
+    bool pending_ver_list;
     bool pending_apply;
     bool pending_fail;
     char err_msg[160];
     char prog_text[128];
     unsigned long prog_gen;
+
+    /* Version selector window */
+    UpRelease ver_list[MAX_VER_LIST];
+    int ver_count;
+    int ver_sel;
+    int ver_scroll;
+    unsigned long ver_click_tick;
+    int ver_click_idx;
+    WindowPtr ver_win;
+    ControlHandle ver_root;
+    ControlHandle ver_install;
+    ControlHandle ver_cancel;
+    ControlHandle ver_sb;
 
     /* Relaunch target */
     bool relaunch_pending;
@@ -793,9 +809,226 @@ void updater_init(AuNet *net, bool *running_flag, bool auto_check, void (*status
         start_api_check(true);
 }
 
+static void close_ver_win(void)
+{
+    if (!U.ver_win)
+        return;
+    WindowPtr w = U.ver_win;
+    U.ver_win = NULL;
+    U.ver_root = NULL;
+    U.ver_install = NULL;
+    U.ver_cancel = NULL;
+    U.ver_sb = NULL;
+    DisposeWindow(w);
+}
+
+static void start_download(void);
+
+static void list_cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *r)
+{
+    (void)ctx;
+    if (t != U.xfer)
+        return;
+    if (r->status < 200 || r->status >= 300) {
+        snprintf(U.err_msg, sizeof U.err_msg, "Could not load versions (HTTP %d).", r->status);
+        U.pending_fail = true;
+        U.xfer = NULL;
+        au_http_cancel(t);
+    }
+}
+
+static void list_cb_data(void *ctx, AuHttpTransfer *t, const void *data, size_t len)
+{
+    (void)ctx;
+    if (t != U.xfer || U.pending_fail)
+        return;
+    if (U.api_buf.len + len > MAX_API_JSON)
+        return;
+    au_buf_append(&U.api_buf, data, len);
+}
+
+static void list_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
+{
+    (void)ctx;
+    if (t != U.xfer)
+        return;
+    U.xfer = NULL;
+    if (U.pending_fail)
+        return;
+    if (err != AU_NET_OK) {
+        snprintf(U.err_msg, sizeof U.err_msg, "Network error: %s", au_net_error_name(err));
+        U.pending_fail = true;
+        return;
+    }
+    U.ver_count = updater_parse_github_releases((const char *)U.api_buf.data, U.api_buf.len, U.ver_list, MAX_VER_LIST);
+    U.ver_sel = U.ver_count > 0 ? 0 : -1;
+    U.ver_scroll = 0;
+    U.state = UP_IDLE;
+    if (U.ver_count == 0) {
+        snprintf(U.err_msg, sizeof U.err_msg, "No releases found.");
+        U.pending_fail = true;
+        return;
+    }
+    U.pending_ver_list = true;
+}
+
+static void draw_ver_win(void)
+{
+    if (!U.ver_win)
+        return;
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)U.ver_win);
+
+    Rect r;
+    GetWindowPortBounds(U.ver_win, &r);
+    EraseRect(&r);
+
+    TextFont(3);
+    TextSize(10);
+    TextFace(bold);
+    ForeColor(blackColor);
+    char hdr[64];
+    snprintf(hdr, sizeof hdr, "Current: v%s", MAC9TUBE_VERSION);
+    Str255 ps;
+    to_pstr(hdr, ps);
+    MoveTo(16, 22);
+    DrawString(ps);
+
+    Rect lr = {32, 16, 212, 320 - 16};
+    Rect lbody = {lr.top, lr.left, lr.bottom, (short)(lr.right - 16)};
+    RGBColor white = {0xFFFF, 0xFFFF, 0xFFFF};
+    RGBColor sel_bg = {0x3333, 0x6666, 0xBBBB};
+    RGBColor border = {0x8888, 0x8888, 0x8888};
+    RGBColor black = {0, 0, 0};
+    RGBColor gray = {0x6060, 0x6060, 0x6060};
+
+    RGBBackColor(&white);
+    EraseRect(&lbody);
+    TextFace(0);
+
+    if (U.state == UP_LIST_API) {
+        RGBForeColor(&gray);
+        to_pstr("Loading versions...", ps);
+        MoveTo((short)(lbody.left + 10), (short)(lbody.top + 22));
+        DrawString(ps);
+    } else {
+        for (int row = 0; row < 9; row++) {
+            int idx = U.ver_scroll + row;
+            if (idx >= U.ver_count)
+                break;
+            Rect rr = {(short)(lbody.top + 1 + row * 20), (short)(lbody.left + 1),
+                       (short)(lbody.top + 1 + (row + 1) * 20), (short)(lbody.right - 1)};
+            bool sel = (idx == U.ver_sel);
+            RGBBackColor(sel ? &sel_bg : &white);
+            EraseRect(&rr);
+            RGBForeColor(sel ? &white : &black);
+            TextFace(sel ? bold : 0);
+            char line[64];
+            unsigned long kb = U.ver_list[idx].size ? (unsigned long)(U.ver_list[idx].size / 1024u) : 0;
+            if (kb > 0)
+                snprintf(line, sizeof line, "v%s (%lu KB)", U.ver_list[idx].version, kb);
+            else
+                snprintf(line, sizeof line, "v%s", U.ver_list[idx].version);
+            to_pstr(line, ps);
+            MoveTo((short)(rr.left + 8), (short)(rr.top + 14));
+            DrawString(ps);
+        }
+    }
+
+    RGBForeColor(&border);
+    FrameRect(&lr);
+    ForeColor(blackColor);
+    BackColor(whiteColor);
+
+    DrawControls(U.ver_win);
+    SetPort(saved);
+}
+
+void updater_open_versions(void)
+{
+    if (!U.net) {
+        show_err("Network unavailable.");
+        return;
+    }
+    if (U.ver_win) {
+        SelectWindow(U.ver_win);
+        return;
+    }
+    if (U.state != UP_IDLE)
+        return;
+
+    Rect sr = qd.screenBits.bounds;
+    short w = 320, h = 256;
+    short left = (short)((sr.left + sr.right - w) / 2);
+    short top = (short)((sr.top + sr.bottom - h) / 2);
+    if (top < 44)
+        top = 44;
+    Rect wr = {top, left, (short)(top + h), (short)(left + w)};
+
+    U.ver_win = NewCWindow(NULL, &wr, (ConstStr255Param) "\pSelect Version", true, noGrowDocProc, (WindowPtr)-1,
+                           true, 0);
+    if (!U.ver_win)
+        return;
+
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)U.ver_win);
+    SetThemeWindowBackground(U.ver_win, kAuThemeBrushDialogBackgroundActive, true);
+    CreateRootControl(U.ver_win, &U.ver_root);
+
+    Rect r_sb = {32, (short)(w - 32), 212, (short)(w - 16)};
+    U.ver_sb = NewControl(U.ver_win, &r_sb, (ConstStr255Param) "\p", true, 0, 0, 0, scrollBarProc, 0);
+    EmbedControl(U.ver_sb, U.ver_root);
+
+    Rect r_cancel = {h - 34, w - 186, h - 14, w - 106};
+    U.ver_cancel = NewControl(U.ver_win, &r_cancel, (ConstStr255Param) "\pCancel", true, 0, 0, 0,
+                              kAuControlPushButtonProc, 0);
+    EmbedControl(U.ver_cancel, U.ver_root);
+
+    Rect r_inst = {h - 34, w - 96, h - 14, w - 16};
+    U.ver_install = NewControl(U.ver_win, &r_inst, (ConstStr255Param) "\pInstall", true, 0, 0, 0,
+                               kAuControlPushButtonProc, 0);
+    EmbedControl(U.ver_install, U.ver_root);
+    DeactivateControl(U.ver_install);
+
+    SetPort(saved);
+
+    cancel_transfer();
+    U.ver_count = 0;
+    U.ver_sel = -1;
+    U.ver_scroll = 0;
+    U.state = UP_LIST_API;
+    U.silent = false;
+
+    AuHttpRequest rq;
+    au_http_request_init(&rq, GH_API_LIST_URL);
+    rq.dest = AU_DEST_EMPTY;
+    rq.mode = AU_MODE_NO_CORS;
+    rq.no_cache = true;
+    rq.total_timeout_ms = 20000;
+    au_headers_set(&rq.headers, "Accept", "application/vnd.github+json");
+    au_headers_set(&rq.headers, "User-Agent", "Mac9Tube/" MAC9TUBE_VERSION);
+
+    AuHttpCallbacks cb;
+    memset(&cb, 0, sizeof cb);
+    cb.response = list_cb_response;
+    cb.data = list_cb_data;
+    cb.done = list_cb_done;
+
+    U.xfer = au_http_start(U.net, &rq, &cb);
+    au_http_request_free(&rq);
+    if (!U.xfer) {
+        U.state = UP_IDLE;
+        close_ver_win();
+        show_err("Could not load versions.");
+    }
+}
+
 void updater_shutdown(void)
 {
     cancel_transfer();
+    close_ver_win();
     close_prog_win();
     au_buf_free(&U.api_buf);
 }
@@ -879,6 +1112,29 @@ void updater_idle(void)
         return;
     }
 
+    if (U.pending_ver_list) {
+        U.pending_ver_list = false;
+        if (U.ver_win) {
+            int max_top = U.ver_count - 9;
+            if (max_top < 0)
+                max_top = 0;
+            if (U.ver_sb) {
+                SetControlMaximum(U.ver_sb, (short)max_top);
+                SetControlValue(U.ver_sb, 0);
+            }
+            if (U.ver_install && U.ver_count > 0)
+                ActivateControl(U.ver_install);
+            GrafPtr saved;
+            GetPort(&saved);
+            SetPort((GrafPtr)U.ver_win);
+            Rect r;
+            GetWindowPortBounds(U.ver_win, &r);
+            InvalRect(&r);
+            SetPort(saved);
+        }
+        return;
+    }
+
     if (U.pending_apply) {
         U.pending_apply = false;
         close_prog_win();
@@ -889,6 +1145,146 @@ void updater_idle(void)
 
 bool updater_handle_event(EventRecord *ev)
 {
+    if (!ev)
+        return false;
+
+    if (U.ver_win) {
+        if (ev->what == updateEvt && (WindowPtr)ev->message == U.ver_win) {
+            BeginUpdate(U.ver_win);
+            draw_ver_win();
+            EndUpdate(U.ver_win);
+            return true;
+        }
+        if (ev->what == activateEvt && (WindowPtr)ev->message == U.ver_win) {
+            GrafPtr saved;
+            GetPort(&saved);
+            SetPort((GrafPtr)U.ver_win);
+            if (U.ver_root) {
+                if (ev->modifiers & activeFlag)
+                    ActivateControl(U.ver_root);
+                else
+                    DeactivateControl(U.ver_root);
+            }
+            SetPort(saved);
+            return true;
+        }
+        if ((ev->what == keyDown || ev->what == autoKey) && FrontWindow() == U.ver_win) {
+            unsigned char ch = (unsigned char)(ev->message & charCodeMask);
+            if (ch == 0x1B || ((ev->modifiers & cmdKey) && ch == '.')) {
+                if (U.state == UP_LIST_API)
+                    cancel_transfer();
+                close_ver_win();
+                return true;
+            }
+            if ((ch == '\r' || ch == 0x03) && U.ver_sel >= 0 && U.ver_sel < U.ver_count) {
+                U.latest = U.ver_list[U.ver_sel];
+                close_ver_win();
+                start_download();
+                return true;
+            }
+            return true;
+        }
+        if (ev->what == mouseDown) {
+            WindowPtr hw = NULL;
+            short part = FindWindow(ev->where, &hw);
+            if (hw == U.ver_win) {
+                if (FrontWindow() != U.ver_win) {
+                    SelectWindow(U.ver_win);
+                    return true;
+                }
+                if (part == inDrag) {
+                    Rect lim = qd.screenBits.bounds;
+                    InsetRect(&lim, 4, 4);
+                    DragWindow(U.ver_win, ev->where, &lim);
+                    return true;
+                }
+                if (part == inGoAway) {
+                    if (TrackGoAway(U.ver_win, ev->where)) {
+                        if (U.state == UP_LIST_API)
+                            cancel_transfer();
+                        close_ver_win();
+                    }
+                    return true;
+                }
+                if (part == inContent) {
+                    GrafPtr saved;
+                    GetPort(&saved);
+                    SetPort((GrafPtr)U.ver_win);
+                    Point pt = ev->where;
+                    GlobalToLocal(&pt);
+                    SInt16 cp = 0;
+                    ControlHandle c = FindControlUnderMouse(pt, U.ver_win, &cp);
+                    if (c && c != U.ver_root) {
+                        if (c == U.ver_sb) {
+                            if (cp == inThumb) {
+                                HandleControlClick(c, pt, ev->modifiers, NULL);
+                                U.ver_scroll = GetControlValue(c);
+                            } else {
+                                short v = GetControlValue(c);
+                                short mx = GetControlMaximum(c);
+                                if (cp == inUpButton)
+                                    v--;
+                                else if (cp == inDownButton)
+                                    v++;
+                                else if (cp == inPageUp)
+                                    v -= 9;
+                                else if (cp == inPageDown)
+                                    v += 9;
+                                if (v < 0)
+                                    v = 0;
+                                if (v > mx)
+                                    v = mx;
+                                SetControlValue(c, v);
+                                U.ver_scroll = v;
+                            }
+                            Rect lr = {32, 16, 212, 320 - 32};
+                            InvalRect(&lr);
+                        } else if (cp && HandleControlClick(c, pt, ev->modifiers, NULL)) {
+                            if (c == U.ver_cancel) {
+                                if (U.state == UP_LIST_API)
+                                    cancel_transfer();
+                                SetPort(saved);
+                                close_ver_win();
+                                return true;
+                            }
+                            if (c == U.ver_install && U.ver_sel >= 0 && U.ver_sel < U.ver_count) {
+                                U.latest = U.ver_list[U.ver_sel];
+                                SetPort(saved);
+                                close_ver_win();
+                                start_download();
+                                return true;
+                            }
+                        }
+                    } else {
+                        Rect lbody = {32, 16, 212, 320 - 32};
+                        if (PtInRect(pt, &lbody) && U.ver_count > 0) {
+                            int row = (pt.v - (lbody.top + 1)) / 20;
+                            int idx = U.ver_scroll + row;
+                            if (row >= 0 && row < 9 && idx >= 0 && idx < U.ver_count) {
+                                unsigned long now = TickCount();
+                                bool dbl = (idx == U.ver_click_idx &&
+                                            (now - U.ver_click_tick) <= (unsigned long)GetDblTime());
+                                U.ver_sel = idx;
+                                U.ver_click_idx = idx;
+                                U.ver_click_tick = now;
+                                InvalRect(&lbody);
+                                if (dbl) {
+                                    U.latest = U.ver_list[idx];
+                                    SetPort(saved);
+                                    close_ver_win();
+                                    start_download();
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    SetPort(saved);
+                    return true;
+                }
+            }
+        }
+    }
+
     if (!U.prog_win || !ev)
         return false;
 

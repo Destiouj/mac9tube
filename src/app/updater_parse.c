@@ -223,6 +223,34 @@ bool updater_parse_github_release(const char *json, size_t len, UpRelease *out)
     return false;
 }
 
+int updater_parse_github_releases(const char *json, size_t len, UpRelease *out, int max_out)
+{
+    if (!json || len == 0 || !out || max_out <= 0)
+        return 0;
+    size_t p = skip_ws(json, 0, len);
+    if (p >= len || json[p] != '[')
+        return 0;
+    p++;
+    int count = 0;
+    while (p < len && count < max_out) {
+        p = skip_ws(json, p, len);
+        if (p >= len || json[p] == ']')
+            break;
+        if (json[p] == ',') {
+            p++;
+            continue;
+        }
+        size_t oe = skip_val(json, p, len);
+        if (!oe)
+            break;
+        UpRelease rel;
+        if (updater_parse_github_release(json + p, oe - p, &rel))
+            out[count++] = rel;
+        p = oe;
+    }
+    return count;
+}
+
 bool updater_parse_redirect_tag(const char *final_url, UpRelease *out)
 {
     memset(out, 0, sizeof *out);
