@@ -1,0 +1,786 @@
+/* Native YouTube Innertube search + IOS direct M4A/MP4 extractor. */
+#include "yt_innertube.h"
+
+#include "core/core.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define YT_MAX_RESP_BYTES (2u * 1024u * 1024u)
+
+/* ---- Video ID extraction ---- */
+
+static bool is_vid_char(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+}
+
+static bool take_vid_11(const char *p, char out_id[16])
+{
+    for (int i = 0; i < 11; i++) {
+        if (!is_vid_char(p[i]))
+            return false;
+    }
+    if (is_vid_char(p[11]))
+        return false;
+    memcpy(out_id, p, 11);
+    out_id[11] = 0;
+    return true;
+}
+
+bool yt_extract_video_id(const char *input, char out_id[16])
+{
+    if (!input || !out_id)
+        return false;
+    while (*input == ' ' || *input == '\t' || *input == '\r' || *input == '\n')
+        input++;
+    size_t len = strlen(input);
+    while (len > 0 && (input[len - 1] == ' ' || input[len - 1] == '\t' || input[len - 1] == '\r' ||
+                       input[len - 1] == '\n'))
+        len--;
+    if (len == 11) {
+        char tmp[12];
+        memcpy(tmp, input, 11);
+        tmp[11] = 0;
+        if (take_vid_11(tmp, out_id))
+            return true;
+    }
+
+    static const char *const kMarkers[] = {
+        "v=", "youtu.be/", "/shorts/", "/embed/", "/live/", "/v/",
+    };
+    for (size_t i = 0; i < sizeof(kMarkers) / sizeof(kMarkers[0]); i++) {
+        const char *m = kMarkers[i];
+        size_t ml = strlen(m);
+        const char *p = input;
+        while ((p = strstr(p, m)) != NULL) {
+            if (i == 0 && p > input && p[-1] != '?' && p[-1] != '&') {
+                p += ml;
+                continue;
+            }
+            if (take_vid_11(p + ml, out_id))
+                return true;
+            p += ml;
+        }
+    }
+    return false;
+}
+
+void yt_media_info_free(YtMediaInfo *info)
+{
+    if (!info)
+        return;
+    au_free(info->audio_url);
+    au_free(info->video_url);
+    memset(info, 0, sizeof *info);
+}
+
+/* ---- Compact JSON scanner helpers ---- */
+
+static int hex_val(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F')
+        return 10 + (c - 'A');
+    return -1;
+}
+
+static size_t skip_ws(const char *s, size_t pos, size_t end)
+{
+    while (pos < end && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n'))
+        pos++;
+    return pos;
+}
+
+/* Reads a JSON string starting at opening '"' at s[pos]. Returns position just
+ * after closing '"' (or 0 on error). Appends decoded UTF-8/ASCII bytes into out. */
+static size_t read_json_str_buf(const char *s, size_t pos, size_t end, AuBuf *out)
+{
+    if (pos >= end || s[pos] != '"')
+        return 0;
+    pos++;
+    while (pos < end) {
+        char c = s[pos++];
+        if (c == '"')
+            return pos;
+        if (c == '\\' && pos < end) {
+            char e = s[pos++];
+            switch (e) {
+            case '"':
+            case '\\':
+            case '/':
+                if (out)
+                    au_buf_putc(out, e);
+                break;
+            case 'b':
+                if (out)
+                    au_buf_putc(out, '\b');
+                break;
+            case 'f':
+                if (out)
+                    au_buf_putc(out, '\f');
+                break;
+            case 'n':
+                if (out)
+                    au_buf_putc(out, '\n');
+                break;
+            case 'r':
+                if (out)
+                    au_buf_putc(out, '\r');
+                break;
+            case 't':
+                if (out)
+                    au_buf_putc(out, '\t');
+                break;
+            case 'u':
+                if (pos + 4 <= end) {
+                    int h0 = hex_val(s[pos]), h1 = hex_val(s[pos + 1]), h2 = hex_val(s[pos + 2]),
+                        h3 = hex_val(s[pos + 3]);
+                    if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                        uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                        pos += 4;
+                        if (out) {
+                            if (cp < 0x80u) {
+                                au_buf_putc(out, (char)cp);
+                            } else if (cp < 0x800u) {
+                                au_buf_putc(out, (char)(0xC0u | (cp >> 6)));
+                                au_buf_putc(out, (char)(0x80u | (cp & 0x3Fu)));
+                            } else {
+                                au_buf_putc(out, (char)(0xE0u | (cp >> 12)));
+                                au_buf_putc(out, (char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                                au_buf_putc(out, (char)(0x80u | (cp & 0x3Fu)));
+                            }
+                        }
+                    }
+                }
+                break;
+            default:
+                if (out)
+                    au_buf_putc(out, e);
+                break;
+            }
+        } else if (out) {
+            au_buf_putc(out, c);
+        }
+    }
+    return 0;
+}
+
+static size_t read_json_str_copy(const char *s, size_t pos, size_t end, char *dst, size_t cap)
+{
+    AuBuf b;
+    au_buf_init(&b);
+    size_t next = read_json_str_buf(s, pos, end, &b);
+    if (next && dst && cap > 0) {
+        size_t n = b.len < cap - 1 ? b.len : cap - 1;
+        if (n > 0)
+            memcpy(dst, b.data, n);
+        dst[n] = 0;
+    }
+    au_buf_free(&b);
+    return next;
+}
+
+/* Skips one JSON value starting at s[pos]. Returns position just past value, or 0 on error. */
+static size_t skip_json_val(const char *s, size_t pos, size_t end)
+{
+    pos = skip_ws(s, pos, end);
+    if (pos >= end)
+        return 0;
+    char c = s[pos];
+    if (c == '"')
+        return read_json_str_buf(s, pos, end, NULL);
+    if (c == '{' || c == '[') {
+        int depth = 0;
+        while (pos < end) {
+            char ch = s[pos];
+            if (ch == '"') {
+                pos = read_json_str_buf(s, pos, end, NULL);
+                if (!pos)
+                    return 0;
+                continue;
+            }
+            if (ch == '{' || ch == '[')
+                depth++;
+            else if (ch == '}' || ch == ']') {
+                depth--;
+                pos++;
+                if (depth == 0)
+                    return pos;
+                continue;
+            }
+            pos++;
+        }
+        return 0;
+    }
+    /* number, true, false, null */
+    while (pos < end && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' && s[pos] != ' ' && s[pos] != '\t' &&
+           s[pos] != '\r' && s[pos] != '\n')
+        pos++;
+    return pos;
+}
+
+/* Finds direct top-level key inside JSON object [obj_start, obj_end).
+ * Writes [val_start, val_end) of the value and returns true if found. */
+static bool json_obj_get(const char *s, size_t obj_start, size_t obj_end, const char *key, size_t *val_start,
+                         size_t *val_end)
+{
+    size_t pos = skip_ws(s, obj_start, obj_end);
+    if (pos >= obj_end || s[pos] != '{')
+        return false;
+    pos++;
+    size_t klen = strlen(key);
+    while (pos < obj_end) {
+        pos = skip_ws(s, pos, obj_end);
+        if (pos >= obj_end || s[pos] == '}')
+            return false;
+        if (s[pos] == ',') {
+            pos++;
+            continue;
+        }
+        if (s[pos] != '"')
+            return false;
+        size_t ks = pos + 1;
+        size_t ke_after = read_json_str_buf(s, pos, obj_end, NULL);
+        if (!ke_after)
+            return false;
+        size_t ke = ke_after - 1;
+        bool match = (ke - ks == klen && memcmp(s + ks, key, klen) == 0);
+        pos = skip_ws(s, ke_after, obj_end);
+        if (pos >= obj_end || s[pos] != ':')
+            return false;
+        pos = skip_ws(s, pos + 1, obj_end);
+        size_t vend = skip_json_val(s, pos, obj_end);
+        if (!vend)
+            return false;
+        if (match) {
+            *val_start = pos;
+            *val_end = vend;
+            return true;
+        }
+        pos = vend;
+    }
+    return false;
+}
+
+/* Extracts text from a YouTube text object: either {"simpleText":"..."} or {"runs":[{"text":"..."}]} */
+static bool yt_extract_text_obj(const char *s, size_t start, size_t end, char *dst, size_t cap)
+{
+    size_t vs = 0, ve = 0;
+    if (json_obj_get(s, start, end, "simpleText", &vs, &ve))
+        return read_json_str_copy(s, vs, ve, dst, cap) != 0;
+    if (json_obj_get(s, start, end, "runs", &vs, &ve)) {
+        size_t p = skip_ws(s, vs, ve);
+        if (p < ve && s[p] == '[') {
+            p = skip_ws(s, p + 1, ve);
+            size_t elem_end = skip_json_val(s, p, ve);
+            if (elem_end) {
+                size_t ts = 0, te = 0;
+                if (json_obj_get(s, p, elem_end, "text", &ts, &te))
+                    return read_json_str_copy(s, ts, te, dst, cap) != 0;
+            }
+        }
+    }
+    return false;
+}
+
+static uint64_t parse_u64_val(const char *s, size_t vs, size_t ve)
+{
+    char tmp[32];
+    if (vs < ve && s[vs] == '"') {
+        if (!read_json_str_copy(s, vs, ve, tmp, sizeof tmp))
+            return 0;
+    } else {
+        size_t n = ve - vs;
+        if (n >= sizeof tmp)
+            n = sizeof(tmp) - 1;
+        memcpy(tmp, s + vs, n);
+        tmp[n] = 0;
+    }
+    return (uint64_t)strtoull(tmp, NULL, 10);
+}
+
+/* ---- JSON parsers for Search and Player ---- */
+
+void yt_parse_search_json(const char *json, size_t len, YtSearchResult *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!json || len == 0) {
+        snprintf(out->error, sizeof out->error, "Empty YouTube search response");
+        return;
+    }
+
+    const char *needle = "\"videoRenderer\"";
+    size_t nlen = strlen(needle);
+    size_t pos = 0;
+
+    while (pos + nlen < len && out->count < YT_MAX_RESULTS) {
+        const char *hit = NULL;
+        for (size_t i = pos; i + nlen <= len; i++) {
+            if (json[i] == '"' && memcmp(json + i, needle, nlen) == 0) {
+                hit = json + i;
+                break;
+            }
+        }
+        if (!hit)
+            break;
+        size_t p = (size_t)(hit - json) + nlen;
+        p = skip_ws(json, p, len);
+        if (p >= len || json[p] != ':') {
+            pos = p;
+            continue;
+        }
+        p = skip_ws(json, p + 1, len);
+        size_t obj_end = skip_json_val(json, p, len);
+        if (!obj_end)
+            break;
+        pos = obj_end;
+
+        size_t vs = 0, ve = 0;
+        char vid[16] = {0};
+        if (!json_obj_get(json, p, obj_end, "videoId", &vs, &ve) ||
+            !read_json_str_copy(json, vs, ve, vid, sizeof vid) || strlen(vid) != 11)
+            continue;
+
+        bool dup = false;
+        for (int i = 0; i < out->count; i++) {
+            if (strcmp(out->items[i].video_id, vid) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+
+        YtSearchItem *it = &out->items[out->count];
+        memset(it, 0, sizeof *it);
+        snprintf(it->video_id, sizeof it->video_id, "%s", vid);
+
+        if (json_obj_get(json, p, obj_end, "title", &vs, &ve))
+            yt_extract_text_obj(json, vs, ve, it->title, sizeof it->title);
+        if (!it->title[0])
+            snprintf(it->title, sizeof it->title, "%s", vid);
+
+        if (json_obj_get(json, p, obj_end, "ownerText", &vs, &ve))
+            yt_extract_text_obj(json, vs, ve, it->author, sizeof it->author);
+        else if (json_obj_get(json, p, obj_end, "longBylineText", &vs, &ve))
+            yt_extract_text_obj(json, vs, ve, it->author, sizeof it->author);
+
+        if (json_obj_get(json, p, obj_end, "lengthText", &vs, &ve))
+            yt_extract_text_obj(json, vs, ve, it->duration, sizeof it->duration);
+        else
+            snprintf(it->duration, sizeof it->duration, "LIVE");
+
+        out->count++;
+    }
+
+    if (out->count == 0) {
+        snprintf(out->error, sizeof out->error, "No YouTube results found");
+        return;
+    }
+    out->ok = true;
+}
+
+static int audio_rank(int itag, const char *mime)
+{
+    if (itag == 140)
+        return 100; /* 128k AAC-LC M4A (ideal for QuickTime 6) */
+    if (itag == 139)
+        return 80; /* 48k HE-AAC M4A */
+    if (mime && strstr(mime, "audio/mp4"))
+        return 60;
+    return 0;
+}
+
+static int video_rank(int itag, const char *mime)
+{
+    if (itag == 18)
+        return 110; /* 360p H.264+AAC progressive muxed MP4 */
+    if (itag == 133)
+        return 100; /* 240p H.264 DASH (smooth on PPC G3/G4) */
+    if (itag == 134)
+        return 90; /* 360p H.264 DASH */
+    if (itag == 160)
+        return 75; /* 144p H.264 DASH */
+    if (itag == 135)
+        return 50; /* 480p H.264 DASH */
+    if (mime && strstr(mime, "video/mp4") && strstr(mime, "avc1"))
+        return 30;
+    return 0;
+}
+
+static void scan_formats_array(const char *json, size_t arr_start, size_t arr_end, bool is_muxed_array,
+                               int *best_audio_rank, int *best_video_rank, YtMediaInfo *out)
+{
+    size_t pos = skip_ws(json, arr_start, arr_end);
+    if (pos >= arr_end || json[pos] != '[')
+        return;
+    pos++;
+    while (pos < arr_end) {
+        pos = skip_ws(json, pos, arr_end);
+        if (pos >= arr_end || json[pos] == ']')
+            break;
+        if (json[pos] == ',') {
+            pos++;
+            continue;
+        }
+        size_t oend = skip_json_val(json, pos, arr_end);
+        if (!oend)
+            break;
+
+        size_t vs = 0, ve = 0;
+        int itag = 0;
+        char mime[96] = {0};
+        char qlabel[24] = {0};
+        uint64_t clen = 0;
+        AuBuf urlb;
+        au_buf_init(&urlb);
+
+        if (json_obj_get(json, pos, oend, "itag", &vs, &ve))
+            itag = (int)parse_u64_val(json, vs, ve);
+        if (json_obj_get(json, pos, oend, "mimeType", &vs, &ve))
+            read_json_str_copy(json, vs, ve, mime, sizeof mime);
+        if (json_obj_get(json, pos, oend, "qualityLabel", &vs, &ve))
+            read_json_str_copy(json, vs, ve, qlabel, sizeof qlabel);
+        if (json_obj_get(json, pos, oend, "contentLength", &vs, &ve))
+            clen = parse_u64_val(json, vs, ve);
+        if (json_obj_get(json, pos, oend, "url", &vs, &ve))
+            read_json_str_buf(json, vs, ve, &urlb);
+
+        if (urlb.len > 8) {
+            int ar = audio_rank(itag, mime);
+            if (ar > *best_audio_rank) {
+                *best_audio_rank = ar;
+                au_free(out->audio_url);
+                out->audio_url = au_strndup(urlb.data, urlb.len);
+                out->audio_len = clen;
+                out->audio_itag = itag;
+            }
+            int vr = video_rank(itag, mime);
+            if (vr > *best_video_rank) {
+                *best_video_rank = vr;
+                au_free(out->video_url);
+                out->video_url = au_strndup(urlb.data, urlb.len);
+                out->video_len = clen;
+                out->video_itag = itag;
+                out->video_is_muxed = is_muxed_array || (itag == 18);
+                snprintf(out->video_label, sizeof out->video_label, "%s", qlabel[0] ? qlabel : "MP4");
+            }
+        }
+
+        au_buf_free(&urlb);
+        pos = oend;
+    }
+}
+
+void yt_parse_player_json(const char *video_id, const char *json, size_t len, YtMediaInfo *out)
+{
+    memset(out, 0, sizeof *out);
+    if (video_id)
+        snprintf(out->video_id, sizeof out->video_id, "%s", video_id);
+    if (!json || len == 0) {
+        snprintf(out->error, sizeof out->error, "Empty YouTube player response");
+        return;
+    }
+
+    size_t ps = 0, pe = 0;
+    if (json_obj_get(json, 0, len, "playabilityStatus", &ps, &pe)) {
+        size_t ss = 0, se = 0;
+        char status[32] = {0};
+        if (json_obj_get(json, ps, pe, "status", &ss, &se))
+            read_json_str_copy(json, ss, se, status, sizeof status);
+        if (status[0] && strcmp(status, "OK") != 0) {
+            char reason[128] = {0};
+            if (json_obj_get(json, ps, pe, "reason", &ss, &se))
+                read_json_str_copy(json, ss, se, reason, sizeof reason);
+            snprintf(out->error, sizeof out->error, "YouTube %s: %s", status,
+                     reason[0] ? reason : "Video unavailable");
+            return;
+        }
+    }
+
+    size_t ds = 0, de = 0;
+    if (json_obj_get(json, 0, len, "videoDetails", &ds, &de)) {
+        size_t vs = 0, ve = 0;
+        if (json_obj_get(json, ds, de, "title", &vs, &ve))
+            read_json_str_copy(json, vs, ve, out->title, sizeof out->title);
+        if (json_obj_get(json, ds, de, "author", &vs, &ve))
+            read_json_str_copy(json, vs, ve, out->author, sizeof out->author);
+        if (json_obj_get(json, ds, de, "lengthSeconds", &vs, &ve))
+            out->length_sec = (uint32_t)parse_u64_val(json, vs, ve);
+    }
+    if (!out->title[0])
+        snprintf(out->title, sizeof out->title, "%s", out->video_id[0] ? out->video_id : "YouTube Track");
+
+    size_t sds = 0, sde = 0;
+    if (!json_obj_get(json, 0, len, "streamingData", &sds, &sde)) {
+        snprintf(out->error, sizeof out->error, "YouTube returned no streamingData");
+        return;
+    }
+
+    int best_audio = 0, best_video = 0;
+    size_t fs = 0, fe = 0;
+    if (json_obj_get(json, sds, sde, "formats", &fs, &fe))
+        scan_formats_array(json, fs, fe, true, &best_audio, &best_video, out);
+    if (json_obj_get(json, sds, sde, "adaptiveFormats", &fs, &fe))
+        scan_formats_array(json, fs, fe, false, &best_audio, &best_video, out);
+
+    if (!out->audio_url && !out->video_url) {
+        snprintf(out->error, sizeof out->error, "No direct M4A/MP4 stream URL found");
+        return;
+    }
+    out->ok = true;
+}
+
+/* ---- Async HTTP client ---- */
+
+typedef enum { YT_OP_NONE = 0, YT_OP_SEARCH, YT_OP_PLAYER } YtOpKind;
+
+struct YtClient {
+    AuNet *net;
+    AuHttpTransfer *xfer;
+    YtOpKind op;
+    AuBuf resp;
+    int http_status;
+    char req_vid[16];
+
+    bool pending_done;
+    bool pending_fail;
+    char err_msg[160];
+
+    YtSearchDoneFn search_cb;
+    YtPlayerDoneFn player_cb;
+    void *cb_ctx;
+};
+
+static void append_json_escaped(AuBuf *b, const char *s)
+{
+    au_buf_putc(b, '"');
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') {
+            au_buf_putc(b, '\\');
+            au_buf_putc(b, (char)c);
+        } else if (c == '\n') {
+            au_buf_puts(b, "\\n");
+        } else if (c == '\r') {
+            au_buf_puts(b, "\\r");
+        } else if (c == '\t') {
+            au_buf_puts(b, "\\t");
+        } else if (c >= 0x20) {
+            au_buf_putc(b, (char)c);
+        }
+    }
+    au_buf_putc(b, '"');
+}
+
+YtClient *yt_client_new(AuNet *net)
+{
+    YtClient *yt = au_calloc(sizeof *yt);
+    yt->net = net;
+    return yt;
+}
+
+void yt_client_cancel(YtClient *yt)
+{
+    if (!yt)
+        return;
+    if (yt->xfer) {
+        au_http_cancel(yt->xfer);
+        yt->xfer = NULL;
+    }
+    au_buf_free(&yt->resp);
+    yt->op = YT_OP_NONE;
+    yt->http_status = 0;
+    yt->pending_done = false;
+    yt->pending_fail = false;
+    yt->err_msg[0] = 0;
+    yt->search_cb = NULL;
+    yt->player_cb = NULL;
+    yt->cb_ctx = NULL;
+}
+
+void yt_client_free(YtClient *yt)
+{
+    if (!yt)
+        return;
+    yt_client_cancel(yt);
+    au_free(yt);
+}
+
+bool yt_client_busy(const YtClient *yt)
+{
+    return yt && (yt->xfer != NULL || yt->pending_done || yt->pending_fail);
+}
+
+static void yt_cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *r)
+{
+    YtClient *yt = ctx;
+    if (!yt || t != yt->xfer)
+        return;
+    yt->http_status = r->status;
+    if (r->status < 200 || r->status >= 300) {
+        snprintf(yt->err_msg, sizeof yt->err_msg, "YouTube API HTTP %d", r->status);
+        yt->pending_fail = true;
+        yt->xfer = NULL;
+        au_http_cancel(t);
+    }
+}
+
+static void yt_cb_data(void *ctx, AuHttpTransfer *t, const void *data, size_t len)
+{
+    YtClient *yt = ctx;
+    if (!yt || t != yt->xfer || yt->pending_fail || len == 0)
+        return;
+    if (yt->resp.len + len > (size_t)YT_MAX_RESP_BYTES) {
+        snprintf(yt->err_msg, sizeof yt->err_msg, "YouTube API response exceeded 2 MB limit");
+        yt->pending_fail = true;
+        yt->xfer = NULL;
+        au_http_cancel(t);
+        return;
+    }
+    au_buf_append(&yt->resp, data, len);
+}
+
+static void yt_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
+{
+    YtClient *yt = ctx;
+    if (!yt || t != yt->xfer)
+        return;
+    yt->xfer = NULL;
+    if (yt->pending_fail)
+        return;
+    if (err != AU_NET_OK) {
+        snprintf(yt->err_msg, sizeof yt->err_msg, "Network error: %s", au_net_error_name(err));
+        yt->pending_fail = true;
+        return;
+    }
+    yt->pending_done = true;
+}
+
+static bool start_post(YtClient *yt, const char *url, const char *ua, const char *body, size_t body_len)
+{
+    AuHttpRequest rq;
+    au_http_request_init(&rq, url);
+    rq.method = "POST";
+    rq.dest = AU_DEST_EMPTY;
+    rq.mode = AU_MODE_NO_CORS;
+    rq.no_cache = true;
+    rq.body = au_body_from_bytes(body, body_len, "application/json");
+    if (ua && ua[0])
+        au_headers_set(&rq.headers, "User-Agent", ua);
+
+    AuHttpCallbacks cb;
+    memset(&cb, 0, sizeof cb);
+    cb.ctx = yt;
+    cb.response = yt_cb_response;
+    cb.data = yt_cb_data;
+    cb.done = yt_cb_done;
+
+    yt->xfer = au_http_start(yt->net, &rq, &cb);
+    au_http_request_free(&rq);
+    return yt->xfer != NULL;
+}
+
+bool yt_client_search(YtClient *yt, const char *query, YtSearchDoneFn cb, void *ctx)
+{
+    if (!yt || !yt->net || !query || !query[0])
+        return false;
+    yt_client_cancel(yt);
+    yt->op = YT_OP_SEARCH;
+    yt->search_cb = cb;
+    yt->cb_ctx = ctx;
+
+    AuBuf body;
+    au_buf_init(&body);
+    au_buf_puts(&body, "{\"query\":");
+    append_json_escaped(&body, query);
+    au_buf_puts(&body, ",\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250312.01.00\","
+                       "\"hl\":\"en\",\"gl\":\"US\"}}}");
+
+    bool ok = start_post(yt, "https://www.youtube.com/youtubei/v1/search?prettyPrint=false", "Mozilla/5.0", body.data,
+                         body.len);
+    au_buf_free(&body);
+    if (!ok) {
+        yt_client_cancel(yt);
+        return false;
+    }
+    return true;
+}
+
+bool yt_client_resolve(YtClient *yt, const char *video_id, YtPlayerDoneFn cb, void *ctx)
+{
+    if (!yt || !yt->net || !video_id || strlen(video_id) != 11)
+        return false;
+    yt_client_cancel(yt);
+    yt->op = YT_OP_PLAYER;
+    yt->player_cb = cb;
+    yt->cb_ctx = ctx;
+    snprintf(yt->req_vid, sizeof yt->req_vid, "%s", video_id);
+
+    char body[512];
+    int n = snprintf(body, sizeof body,
+                     "{\"videoId\":\"%s\",\"context\":{\"client\":{\"clientName\":\"IOS\","
+                     "\"clientVersion\":\"20.10.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\","
+                     "\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}}}",
+                     video_id);
+    if (n <= 0 || (size_t)n >= sizeof body) {
+        yt_client_cancel(yt);
+        return false;
+    }
+    if (!start_post(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_IOS_UA, body, (size_t)n)) {
+        yt_client_cancel(yt);
+        return false;
+    }
+    return true;
+}
+
+void yt_client_idle(YtClient *yt)
+{
+    if (!yt || (!yt->pending_done && !yt->pending_fail))
+        return;
+
+    YtOpKind op = yt->op;
+    bool failed = yt->pending_fail;
+    char err[160];
+    snprintf(err, sizeof err, "%s", yt->err_msg);
+    YtSearchDoneFn scb = yt->search_cb;
+    YtPlayerDoneFn pcb = yt->player_cb;
+    void *cctx = yt->cb_ctx;
+    char vid[16];
+    snprintf(vid, sizeof vid, "%s", yt->req_vid);
+
+    AuBuf resp = yt->resp;
+    au_buf_init(&yt->resp);
+    yt->op = YT_OP_NONE;
+    yt->pending_done = false;
+    yt->pending_fail = false;
+    yt->err_msg[0] = 0;
+    yt->search_cb = NULL;
+    yt->player_cb = NULL;
+    yt->cb_ctx = NULL;
+
+    if (op == YT_OP_SEARCH && scb) {
+        YtSearchResult res;
+        memset(&res, 0, sizeof res);
+        if (failed)
+            snprintf(res.error, sizeof res.error, "%s", err[0] ? err : "Search failed");
+        else
+            yt_parse_search_json(resp.data, resp.len, &res);
+        scb(cctx, &res);
+    } else if (op == YT_OP_PLAYER && pcb) {
+        YtMediaInfo info;
+        memset(&info, 0, sizeof info);
+        if (failed)
+            snprintf(info.error, sizeof info.error, "%s", err[0] ? err : "Player lookup failed");
+        else
+            yt_parse_player_json(vid, resp.data, resp.len, &info);
+        pcb(cctx, &info);
+    }
+    au_buf_free(&resp);
+}

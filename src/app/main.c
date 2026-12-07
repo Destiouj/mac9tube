@@ -1,0 +1,876 @@
+/* Mac9Tube: Standalone YouTube M4A & MP4 Streamer for PowerPC Mac OS 9.
+ *
+ * Uses Aura's native Open Transport + mbedTLS TLS 1.3 stack with embedded
+ * Mozilla root certificates, YouTube Innertube Search/Player APIs, and
+ * QuickTime 6 DASH-to-.mov playback (no external proxy or server needed). */
+#include <Multiverse.h>
+
+#include "core/core.h"
+#include "net/net.h"
+#include "net/roots.h"
+#include "platform/macos9/appearance.h"
+#include "platform/macos9/clock_mac.h"
+#include "platform/macos9/entropy.h"
+#include "platform/macos9/net_ot.h"
+
+#include "qt_stream.h"
+#include "version.h"
+#include "yt_innertube.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const unsigned char kEmbeddedRoots[] = {
+#embed "../../assets/aura-roots.bin"
+};
+
+enum {
+    kWinW = 640,
+    kWinH = 540,
+    kRowH = 20,
+    kVisibleRows = 10,
+
+    kMenuApple = 128,
+    kMenuFile = 129,
+    kMenuEdit = 130,
+
+    kFileFocus = 1,
+    kFileSave = 2,
+    kFileStop = 4,
+    kFileQuit = 6,
+
+    kEditCut = 1,
+    kEditCopy = 2,
+    kEditPaste = 3,
+    kEditClear = 4,
+    kEditSelectAll = 6
+};
+
+typedef struct App {
+    bool running;
+    bool active;
+
+    /* Network */
+    AuMacEntropy *entropy;
+    AuOtNet *ot;
+    AuNet *net;
+    AuRootStore *roots;
+    YtClient *yt;
+
+    /* Window & Controls */
+    WindowPtr win;
+    ControlHandle root_ctl;
+    ControlHandle ctl_edit;
+    ControlHandle ctl_go;
+    ControlHandle ctl_radio_audio;
+    ControlHandle ctl_radio_video;
+    ControlHandle ctl_stop;
+    ControlHandle ctl_save;
+    ControlHandle ctl_scroll;
+
+    /* Layout rects (window-local) */
+    Rect list_rect;
+    Rect list_body_rect;
+    Rect player_rect;
+
+    /* Search & playback state */
+    bool want_video;
+    bool last_can_save;
+    bool last_busy;
+    bool buttons_synced;
+    YtSearchResult results;
+    int selected_idx;
+    int scroll_top;
+    unsigned long last_click_tick;
+    int last_click_idx;
+
+    char now_title[128];
+    char now_author[64];
+    char banner_msg[160];
+
+    QtStream *qt;
+} App;
+
+static App g_app;
+
+static void to_pstr(const char *s, Str255 out)
+{
+    if (!s) {
+        out[0] = 0;
+        return;
+    }
+    size_t n = strlen(s);
+    if (n > 255)
+        n = 255;
+    out[0] = (unsigned char)n;
+    if (n > 0)
+        memcpy(out + 1, s, n);
+}
+
+static void on_oom(size_t bytes)
+{
+    char buf[32];
+    Str255 p;
+    snprintf(buf, sizeof buf, "%lu", (unsigned long)bytes);
+    to_pstr(buf, p);
+    ParamText(p, (ConstStringPtr) "\p", (ConstStringPtr) "\p", (ConstStringPtr) "\p");
+    InitCursor();
+    StopAlert(130, NULL);
+    ExitToShell();
+}
+
+static void inval_window_rect(const Rect *r)
+{
+    if (!g_app.win || !r)
+        return;
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)g_app.win);
+    InvalRect(r);
+    SetPort(saved);
+}
+
+static void set_banner(const char *msg)
+{
+    snprintf(g_app.banner_msg, sizeof g_app.banner_msg, "%s", msg ? msg : "");
+    Rect r = {296, 12, 316, kWinW - 12};
+    inval_window_rect(&r);
+}
+
+static void sync_buttons(void)
+{
+    if (!g_app.win)
+        return;
+    bool can_save = qt_stream_can_save(g_app.qt);
+    bool busy = yt_client_busy(g_app.yt) || qt_stream_is_busy(g_app.qt);
+    if (g_app.buttons_synced && can_save == g_app.last_can_save && busy == g_app.last_busy)
+        return;
+    g_app.buttons_synced = true;
+    g_app.last_can_save = can_save;
+    g_app.last_busy = busy;
+    if (g_app.ctl_save) {
+        if (can_save)
+            ActivateControl(g_app.ctl_save);
+        else
+            DeactivateControl(g_app.ctl_save);
+    }
+    if (g_app.ctl_stop) {
+        if (busy)
+            ActivateControl(g_app.ctl_stop);
+        else
+            DeactivateControl(g_app.ctl_stop);
+    }
+    MenuHandle fm = GetMenuHandle(kMenuFile);
+    if (fm) {
+        if (can_save)
+            EnableItem(fm, kFileSave);
+        else
+            DisableItem(fm, kFileSave);
+        if (busy)
+            EnableItem(fm, kFileStop);
+        else
+            DisableItem(fm, kFileStop);
+    }
+}
+
+static void update_scrollbar(void)
+{
+    if (!g_app.ctl_scroll)
+        return;
+    int max_top = g_app.results.count - kVisibleRows;
+    if (max_top < 0)
+        max_top = 0;
+    if (g_app.scroll_top > max_top)
+        g_app.scroll_top = max_top;
+    if (g_app.scroll_top < 0)
+        g_app.scroll_top = 0;
+    SetControlMaximum(g_app.ctl_scroll, (short)max_top);
+    SetControlValue(g_app.ctl_scroll, (short)g_app.scroll_top);
+}
+
+/* ---- YouTube callbacks ---- */
+
+static void on_player_resolved(void *ctx, YtMediaInfo *info)
+{
+    (void)ctx;
+    if (!info->ok) {
+        set_banner(info->error[0] ? info->error : "Could not resolve YouTube video");
+        yt_media_info_free(info);
+        sync_buttons();
+        return;
+    }
+
+    snprintf(g_app.now_title, sizeof g_app.now_title, "%s", info->title);
+    snprintf(g_app.now_author, sizeof g_app.now_author, "%s", info->author);
+
+    char msg[160];
+    if (g_app.want_video && info->video_url) {
+        snprintf(msg, sizeof msg, "Streaming %s (%s) — %s", info->video_label[0] ? info->video_label : "MP4",
+                 info->author[0] ? info->author : "YouTube", info->title);
+    } else {
+        snprintf(msg, sizeof msg, "Streaming M4A (%s) — %s", info->author[0] ? info->author : "YouTube", info->title);
+    }
+    set_banner(msg);
+
+    qt_stream_play(g_app.qt, info, g_app.want_video, &g_app.player_rect);
+    yt_media_info_free(info);
+    sync_buttons();
+}
+
+static void on_search_done(void *ctx, const YtSearchResult *res)
+{
+    (void)ctx;
+    if (!res->ok) {
+        g_app.results.count = 0;
+        g_app.selected_idx = -1;
+        g_app.scroll_top = 0;
+        update_scrollbar();
+        inval_window_rect(&g_app.list_rect);
+        set_banner(res->error[0] ? res->error : "YouTube search failed");
+        sync_buttons();
+        return;
+    }
+
+    g_app.results = *res;
+    g_app.selected_idx = res->count > 0 ? 0 : -1;
+    g_app.scroll_top = 0;
+    update_scrollbar();
+    inval_window_rect(&g_app.list_rect);
+
+    char msg[128];
+    snprintf(msg, sizeof msg, "Found %d videos — double-click any track to stream.", res->count);
+    set_banner(msg);
+    sync_buttons();
+}
+
+static void start_resolve_video(const char *vid, const char *hint_title)
+{
+    if (!g_app.yt) {
+        set_banner("Open Transport networking is unavailable.");
+        return;
+    }
+    qt_stream_stop(g_app.qt);
+    if (hint_title && hint_title[0])
+        snprintf(g_app.now_title, sizeof g_app.now_title, "%s", hint_title);
+    else
+        snprintf(g_app.now_title, sizeof g_app.now_title, "%s", vid);
+    g_app.now_author[0] = 0;
+
+    char msg[128];
+    snprintf(msg, sizeof msg, "Resolving YouTube stream (%s)...", vid);
+    set_banner(msg);
+
+    if (!yt_client_resolve(g_app.yt, vid, on_player_resolved, NULL))
+        set_banner("Could not start YouTube player request.");
+    sync_buttons();
+}
+
+static void get_edit_text(char *out, size_t cap)
+{
+    if (!out || cap == 0)
+        return;
+    out[0] = 0;
+    if (!g_app.ctl_edit)
+        return;
+    Size actual = 0;
+    if (GetControlData(g_app.ctl_edit, kAuControlEditTextPart, kAuControlEditTextTextTag, (Size)(cap - 1), out,
+                       &actual) == noErr) {
+        if (actual < 0)
+            actual = 0;
+        if ((size_t)actual >= cap)
+            actual = (Size)(cap - 1);
+        out[actual] = 0;
+    }
+}
+
+static void trigger_go(void)
+{
+    char input[512];
+    get_edit_text(input, sizeof input);
+    const char *p = input;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p++;
+    if (!p[0]) {
+        set_banner("Enter a YouTube search query or paste a YouTube URL.");
+        return;
+    }
+    if (!g_app.yt) {
+        set_banner("Open Transport networking is unavailable.");
+        return;
+    }
+
+    char vid[16];
+    if (yt_extract_video_id(p, vid)) {
+        start_resolve_video(vid, NULL);
+        return;
+    }
+
+    char msg[128];
+    snprintf(msg, sizeof msg, "Searching YouTube for \"%s\"...", p);
+    set_banner(msg);
+    if (!yt_client_search(g_app.yt, p, on_search_done, NULL))
+        set_banner("Could not start YouTube search.");
+    sync_buttons();
+}
+
+static void do_stop(void)
+{
+    yt_client_cancel(g_app.yt);
+    qt_stream_stop(g_app.qt);
+    set_banner("Stopped.");
+    sync_buttons();
+}
+
+/* ---- EditText Clipboard helpers ---- */
+
+static TEHandle get_edit_te(void)
+{
+    TEHandle te = NULL;
+    Size actual = 0;
+    if (g_app.ctl_edit &&
+        GetControlData(g_app.ctl_edit, kAuControlEditTextPart, kAuControlEditTextTEHandleTag, sizeof te, (Ptr)&te,
+                       &actual) == noErr)
+        return te;
+    return NULL;
+}
+
+static void edit_cmd(short item)
+{
+    TEHandle te = get_edit_te();
+    if (!te)
+        return;
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)g_app.win);
+    switch (item) {
+    case kEditCut:
+        TECut(te);
+        ZeroScrap();
+        TEToScrap();
+        break;
+    case kEditCopy:
+        TECopy(te);
+        ZeroScrap();
+        TEToScrap();
+        break;
+    case kEditPaste:
+        TEFromScrap();
+        TEPaste(te);
+        break;
+    case kEditClear:
+        TEDelete(te);
+        break;
+    case kEditSelectAll:
+        TESetSelect(0, 32767, te);
+        break;
+    default:
+        break;
+    }
+    SetPort(saved);
+}
+
+/* ---- Drawing ---- */
+
+static void draw_truncated(const char *s, short x, short y, short max_w)
+{
+    if (!s || !s[0] || max_w <= 8)
+        return;
+    char tmp[128];
+    size_t n = strlen(s);
+    if (n >= sizeof tmp)
+        n = sizeof(tmp) - 1;
+    memcpy(tmp, s, n);
+    tmp[n] = 0;
+    Str255 ps;
+    to_pstr(tmp, ps);
+    while (n > 1 && StringWidth(ps) > max_w) {
+        n--;
+        tmp[n] = 0;
+        if (n >= 3) {
+            tmp[n - 1] = '.';
+            tmp[n - 2] = '.';
+            tmp[n - 3] = '.';
+        }
+        to_pstr(tmp, ps);
+    }
+    MoveTo(x, y);
+    DrawString(ps);
+}
+
+static void draw_results_list(void)
+{
+    RGBColor white = {0xFFFF, 0xFFFF, 0xFFFF};
+    RGBColor alt = {0xF3F3, 0xF5F5, 0xFAFA};
+    RGBColor border = {0x8888, 0x8888, 0x8888};
+    RGBColor sel_bg = {0x3333, 0x6666, 0xBBBB};
+    RGBColor gray = {0x6060, 0x6060, 0x6060};
+    RGBColor black = {0, 0, 0};
+
+    RGBBackColor(&white);
+    EraseRect(&g_app.list_body_rect);
+
+    TextFont(3); /* Geneva */
+    TextSize(10);
+    TextFace(0);
+
+    if (g_app.results.count == 0) {
+        RGBForeColor(&gray);
+        draw_truncated("Type a search query or paste a YouTube URL above, then press Return.",
+                       (short)(g_app.list_body_rect.left + 12), (short)(g_app.list_body_rect.top + 24),
+                       (short)(g_app.list_body_rect.right - g_app.list_body_rect.left - 24));
+    } else {
+        for (int row = 0; row < kVisibleRows; row++) {
+            int idx = g_app.scroll_top + row;
+            if (idx >= g_app.results.count)
+                break;
+            Rect rr;
+            rr.left = (short)(g_app.list_body_rect.left + 1);
+            rr.right = (short)(g_app.list_body_rect.right - 1);
+            rr.top = (short)(g_app.list_body_rect.top + 1 + row * kRowH);
+            rr.bottom = (short)(rr.top + kRowH);
+
+            bool sel = (idx == g_app.selected_idx);
+            if (sel)
+                RGBBackColor(&sel_bg);
+            else if (row & 1)
+                RGBBackColor(&alt);
+            else
+                RGBBackColor(&white);
+            EraseRect(&rr);
+
+            const YtSearchItem *it = &g_app.results.items[idx];
+            short base_y = (short)(rr.top + 14);
+            short dur_w = 46;
+            short auth_w = 135;
+            short title_w = (short)((rr.right - rr.left) - dur_w - auth_w - 22);
+
+            RGBForeColor(sel ? &white : &black);
+            TextFace(sel ? bold : 0);
+            draw_truncated(it->title, (short)(rr.left + 6), base_y, title_w);
+
+            TextFace(0);
+            RGBForeColor(sel ? &white : &gray);
+            draw_truncated(it->author, (short)(rr.left + 12 + title_w), base_y, auth_w);
+
+            Str255 dp;
+            to_pstr(it->duration, dp);
+            short dw = StringWidth(dp);
+            MoveTo((short)(rr.right - dw - 6), base_y);
+            DrawString(dp);
+        }
+    }
+
+    RGBForeColor(&border);
+    FrameRect(&g_app.list_rect);
+    ForeColor(blackColor);
+    BackColor(whiteColor);
+}
+
+static void draw_window(void)
+{
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)g_app.win);
+
+    Rect all;
+    GetWindowPortBounds(g_app.win, &all);
+    EraseRect(&all);
+
+    /* Top label */
+    TextFont(3);
+    TextSize(10);
+    TextFace(bold);
+    ForeColor(blackColor);
+    MoveTo(14, 22);
+    DrawString((ConstStr255Param) "\pYouTube Search or URL:");
+
+    /* Banner / Now Playing line */
+    TextFace(0);
+    MoveTo(14, 310);
+    draw_truncated(g_app.banner_msg[0] ? g_app.banner_msg : "Mac9Tube ready (TLS 1.3 + QuickTime 6).", 14, 310,
+                   kWinW - 28);
+
+    UpdateControls(g_app.win, g_app.win->visRgn);
+    draw_results_list();
+    qt_stream_draw(g_app.qt);
+
+    SetPort(saved);
+}
+
+/* ---- Events ---- */
+
+static void handle_menu(long choice)
+{
+    short menu = HiWord(choice);
+    short item = LoWord(choice);
+    if (menu == 0)
+        return;
+
+    if (menu == kMenuApple) {
+        if (item == 1) {
+            Str255 pv;
+            to_pstr(MAC9TUBE_VERSION, pv);
+            ParamText(pv, (ConstStringPtr) "\p", (ConstStringPtr) "\p", (ConstStringPtr) "\p");
+            InitCursor();
+            Alert(138, NULL);
+        } else {
+            Str255 da;
+            GetMenuItemText(GetMenuHandle(kMenuApple), item, da);
+            OpenDeskAcc(da);
+        }
+    } else if (menu == kMenuFile) {
+        switch (item) {
+        case kFileFocus:
+            SetKeyboardFocus(g_app.win, g_app.ctl_edit, kAuControlEditTextPart);
+            edit_cmd(kEditSelectAll);
+            break;
+        case kFileSave:
+            qt_stream_save_mov(g_app.qt, g_app.now_title);
+            break;
+        case kFileStop:
+            do_stop();
+            break;
+        case kFileQuit:
+            g_app.running = false;
+            break;
+        default:
+            break;
+        }
+    } else if (menu == kMenuEdit) {
+        edit_cmd(item);
+    }
+    HiliteMenu(0);
+}
+
+static pascal void scroll_action(ControlHandle ctl, SInt16 part)
+{
+    short v = GetControlValue(ctl);
+    short mx = GetControlMaximum(ctl);
+    if (part == inUpButton)
+        v--;
+    else if (part == inDownButton)
+        v++;
+    else if (part == inPageUp)
+        v -= kVisibleRows;
+    else if (part == inPageDown)
+        v += kVisibleRows;
+    if (v < 0)
+        v = 0;
+    if (v > mx)
+        v = mx;
+    if (v != GetControlValue(ctl)) {
+        SetControlValue(ctl, v);
+        g_app.scroll_top = v;
+        inval_window_rect(&g_app.list_body_rect);
+    }
+}
+
+static void handle_mouse_down(const EventRecord *ev)
+{
+    WindowPtr hit_win = NULL;
+    short part = FindWindow(ev->where, &hit_win);
+    if (part == inMenuBar) {
+        sync_buttons();
+        handle_menu(MenuSelect(ev->where));
+        return;
+    }
+    if (part == inSysWindow) {
+        SystemClick(ev, hit_win);
+        return;
+    }
+    if (hit_win != g_app.win)
+        return;
+    if (FrontWindow() != g_app.win) {
+        SelectWindow(g_app.win);
+        return;
+    }
+    if (part == inDrag) {
+        Rect lim = qd.screenBits.bounds;
+        InsetRect(&lim, 4, 4);
+        DragWindow(g_app.win, ev->where, &lim);
+        return;
+    }
+    if (part == inGoAway) {
+        if (TrackGoAway(g_app.win, ev->where))
+            g_app.running = false;
+        return;
+    }
+    if (part != inContent)
+        return;
+
+    if (qt_stream_event(g_app.qt, ev))
+        return;
+
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)g_app.win);
+    Point pt = ev->where;
+    GlobalToLocal(&pt);
+
+    SInt16 cpart = 0;
+    ControlHandle ctl = FindControlUnderMouse(pt, g_app.win, &cpart);
+    if (ctl && ctl != g_app.root_ctl) {
+        if (ctl == g_app.ctl_edit) {
+            SetKeyboardFocus(g_app.win, g_app.ctl_edit, kAuControlEditTextPart);
+            HandleControlClick(ctl, pt, ev->modifiers, NULL);
+        } else if (ctl == g_app.ctl_scroll) {
+            ControlActionUPP upp = NewControlActionUPP(scroll_action);
+            if (cpart == inThumb) {
+                HandleControlClick(ctl, pt, ev->modifiers, NULL);
+                g_app.scroll_top = GetControlValue(ctl);
+                inval_window_rect(&g_app.list_body_rect);
+            } else {
+                TrackControl(ctl, pt, upp);
+            }
+            DisposeControlActionUPP(upp);
+        } else {
+            if (HandleControlClick(ctl, pt, ev->modifiers, (ControlActionUPP)-1)) {
+                if (ctl == g_app.ctl_go) {
+                    trigger_go();
+                } else if (ctl == g_app.ctl_radio_audio) {
+                    g_app.want_video = false;
+                    SetControlValue(g_app.ctl_radio_audio, 1);
+                    SetControlValue(g_app.ctl_radio_video, 0);
+                } else if (ctl == g_app.ctl_radio_video) {
+                    g_app.want_video = true;
+                    SetControlValue(g_app.ctl_radio_audio, 0);
+                    SetControlValue(g_app.ctl_radio_video, 1);
+                } else if (ctl == g_app.ctl_stop) {
+                    do_stop();
+                } else if (ctl == g_app.ctl_save) {
+                    qt_stream_save_mov(g_app.qt, g_app.now_title);
+                }
+            }
+        }
+        SetPort(saved);
+        return;
+    }
+
+    if (PtInRect(pt, &g_app.list_body_rect) && g_app.results.count > 0) {
+        int row = (pt.v - (g_app.list_body_rect.top + 1)) / kRowH;
+        int idx = g_app.scroll_top + row;
+        if (row >= 0 && row < kVisibleRows && idx >= 0 && idx < g_app.results.count) {
+            unsigned long now = TickCount();
+            bool dbl = (idx == g_app.last_click_idx && (now - g_app.last_click_tick) <= (unsigned long)GetDblTime());
+            g_app.selected_idx = idx;
+            g_app.last_click_idx = idx;
+            g_app.last_click_tick = now;
+            inval_window_rect(&g_app.list_body_rect);
+            if (dbl) {
+                const YtSearchItem *it = &g_app.results.items[idx];
+                start_resolve_video(it->video_id, it->title);
+            }
+        }
+    }
+    SetPort(saved);
+}
+
+static void handle_key_down(const EventRecord *ev)
+{
+    unsigned char ch = (unsigned char)(ev->message & charCodeMask);
+    SInt16 keycode = (SInt16)((ev->message >> 8) & 0xFF);
+    if (ev->modifiers & cmdKey) {
+        sync_buttons();
+        handle_menu(MenuKey((short)ch));
+        return;
+    }
+    if (ch == '\r' || ch == 0x03) {
+        trigger_go();
+        return;
+    }
+    if (g_app.ctl_edit) {
+        GrafPtr saved;
+        GetPort(&saved);
+        SetPort((GrafPtr)g_app.win);
+        HandleControlKey(g_app.ctl_edit, keycode, (SInt16)ch, ev->modifiers);
+        SetPort(saved);
+    }
+}
+
+/* ---- Startup & Shutdown ---- */
+
+static bool init_window(void)
+{
+    Rect screen = qd.screenBits.bounds;
+    short left = (short)((screen.left + screen.right - kWinW) / 2);
+    short top = (short)((screen.top + screen.bottom - kWinH) / 2);
+    if (top < 44)
+        top = 44;
+    if (left < 8)
+        left = 8;
+    Rect wr = {top, left, (short)(top + kWinH), (short)(left + kWinW)};
+
+    g_app.win = NewCWindow(NULL, &wr, (ConstStr255Param) "\pMac9Tube", true, documentProc, (WindowPtr)-1, true, 0);
+    if (!g_app.win)
+        return false;
+
+    SetPort((GrafPtr)g_app.win);
+    SetThemeWindowBackground(g_app.win, kAuThemeBrushDialogBackgroundActive, false);
+    CreateRootControl(g_app.win, &g_app.root_ctl);
+
+    Rect r_edit = {30, 14, 50, 520};
+    g_app.ctl_edit = NewControl(g_app.win, &r_edit, (ConstStr255Param) "\p", true, 0, 0, 0, kAuControlEditTextProc, 0);
+
+    Rect r_go = {29, 530, 51, kWinW - 14};
+    g_app.ctl_go = NewControl(g_app.win, &r_go, (ConstStr255Param) "\pGo", true, 0, 0, 0, kAuControlPushButtonProc, 0);
+    Boolean is_def = true;
+    SetControlData(g_app.ctl_go, 0, kAuControlPushButtonDefaultTag, sizeof is_def, (Ptr)&is_def);
+
+    Rect r_aud = {60, 14, 78, 150};
+    g_app.ctl_radio_audio =
+        NewControl(g_app.win, &r_aud, (ConstStr255Param) "\pAudio (M4A)", true, 1, 0, 1, kAuControlRadioButtonProc, 0);
+
+    Rect r_vid = {60, 158, 78, 340};
+    g_app.ctl_radio_video = NewControl(g_app.win, &r_vid, (ConstStr255Param) "\pVideo (MP4 + Audio)", true, 0, 0, 1,
+                                       kAuControlRadioButtonProc, 0);
+
+    Rect r_stop = {58, 428, 79, 514};
+    g_app.ctl_stop =
+        NewControl(g_app.win, &r_stop, (ConstStr255Param) "\pStop", true, 0, 0, 0, kAuControlPushButtonProc, 0);
+
+    Rect r_save = {58, 522, 79, kWinW - 14};
+    g_app.ctl_save =
+        NewControl(g_app.win, &r_save, (ConstStr255Param) "\pSave .mov...", true, 0, 0, 0, kAuControlPushButtonProc, 0);
+
+    SetRect(&g_app.list_rect, 14, 88, kWinW - 14, 88 + kVisibleRows * kRowH + 2);
+    SetRect(&g_app.list_body_rect, g_app.list_rect.left, g_app.list_rect.top, (short)(g_app.list_rect.right - 16),
+            g_app.list_rect.bottom);
+    Rect r_sb = {g_app.list_rect.top, (short)(g_app.list_rect.right - 16), g_app.list_rect.bottom,
+                 g_app.list_rect.right};
+    g_app.ctl_scroll = NewControl(g_app.win, &r_sb, (ConstStr255Param) "\p", true, 0, 0, 0, scrollBarProc, 0);
+
+    SetRect(&g_app.player_rect, 14, 318, kWinW - 14, kWinH - 14);
+
+    g_app.selected_idx = -1;
+    g_app.last_click_idx = -1;
+    SetKeyboardFocus(g_app.win, g_app.ctl_edit, kAuControlEditTextPart);
+    return true;
+}
+
+static void init_network(void)
+{
+    g_app.entropy = au_mac_entropy_new();
+    long err = 0;
+    g_app.ot = au_ot_net_new(g_app.entropy, &err);
+    if (!g_app.ot) {
+        snprintf(g_app.banner_msg, sizeof g_app.banner_msg,
+                 "Open Transport unavailable (err %ld) — check TCP/IP control panel.", err);
+        return;
+    }
+    g_app.net = au_net_new(au_ot_net_ops(g_app.ot));
+    char rerr[128] = {0};
+    g_app.roots = au_roots_load(kEmbeddedRoots, sizeof kEmbeddedRoots, rerr, sizeof rerr);
+    if (g_app.roots)
+        au_net_set_roots(g_app.net, g_app.roots);
+    else
+        snprintf(g_app.banner_msg, sizeof g_app.banner_msg, "Root store warning: %s", rerr);
+
+    g_app.yt = yt_client_new(g_app.net);
+}
+
+int main(void)
+{
+    InitGraf(&qd.thePort);
+    InitFonts();
+    InitWindows();
+    InitMenus();
+    TEInit();
+    InitDialogs(NULL);
+    InitCursor();
+    RegisterAppearanceClient();
+
+    au_set_oom_handler(on_oom);
+
+    Handle mbar = GetNewMBar(128);
+    if (mbar) {
+        SetMenuBar(mbar);
+        AppendResMenu(GetMenuHandle(kMenuApple), 'DRVR');
+        DrawMenuBar();
+    }
+
+    qt_stream_init();
+    init_network();
+    if (!init_window())
+        return 1;
+
+    g_app.qt = qt_stream_new(g_app.win, g_app.net);
+    if (!qt_stream_available())
+        set_banner("Warning: QuickTime 6 was not detected on this Mac.");
+    else if (!g_app.banner_msg[0])
+        set_banner("Ready — Search YouTube or paste a YouTube URL (M4A Audio or MP4 Video).");
+    sync_buttons();
+
+    g_app.running = true;
+    g_app.active = true;
+
+    while (g_app.running) {
+        bool hot = yt_client_busy(g_app.yt) || qt_stream_is_busy(g_app.qt) ||
+                   (g_app.net && au_net_active(g_app.net) > 0);
+        EventRecord ev;
+        if (WaitNextEvent(everyEvent, &ev, hot ? 1L : 8L, NULL)) {
+            if (g_app.entropy)
+                au_mac_entropy_event(g_app.entropy, &ev);
+            switch (ev.what) {
+            case mouseDown:
+                handle_mouse_down(&ev);
+                break;
+            case keyDown:
+            case autoKey:
+                handle_key_down(&ev);
+                break;
+            case updateEvt:
+                if ((WindowPtr)ev.message == g_app.win) {
+                    BeginUpdate(g_app.win);
+                    draw_window();
+                    EndUpdate(g_app.win);
+                }
+                break;
+            case activateEvt:
+                if ((WindowPtr)ev.message == g_app.win) {
+                    g_app.active = (ev.modifiers & activeFlag) != 0;
+                    qt_stream_activate(g_app.qt, g_app.active);
+                }
+                break;
+            case osEvt:
+                if (((ev.message >> 24) & 0xFF) == suspendResumeMessage) {
+                    g_app.active = (ev.message & resumeFlag) != 0;
+                    qt_stream_activate(g_app.qt, g_app.active);
+                }
+                break;
+            default:
+                break;
+            }
+        }
+
+        if (g_app.entropy)
+            au_mac_entropy_idle(g_app.entropy);
+        if (g_app.net)
+            au_net_pump(g_app.net);
+        if (g_app.ot)
+            au_ot_net_idle(g_app.ot);
+        if (g_app.yt)
+            yt_client_idle(g_app.yt);
+        if (g_app.qt)
+            qt_stream_idle(g_app.qt);
+        if (g_app.win && g_app.active)
+            IdleControls(g_app.win);
+        sync_buttons();
+    }
+
+    qt_stream_free(g_app.qt);
+    yt_client_free(g_app.yt);
+    if (g_app.net)
+        au_net_free(g_app.net);
+    if (g_app.roots)
+        au_roots_free(g_app.roots);
+    if (g_app.ot)
+        au_ot_net_free(g_app.ot);
+    if (g_app.entropy)
+        au_mac_entropy_free(g_app.entropy);
+    if (g_app.win)
+        DisposeWindow(g_app.win);
+    qt_stream_quit();
+    UnregisterAppearanceClient();
+    return 0;
+}

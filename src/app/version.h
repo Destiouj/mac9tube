@@ -1,0 +1,6 @@
+#ifndef MAC9TUBE_VERSION_H
+#define MAC9TUBE_VERSION_H
+
+#define MAC9TUBE_VERSION "0.1.0"
+
+#endif

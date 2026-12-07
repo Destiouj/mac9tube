@@ -1,0 +1,13 @@
+#include "MacTypes.r"
+
+resource 'vers' (1) {
+	0x@M9T_VERS_MAJOR@, 0x@M9T_VERS_MINOR@, @M9T_VERS_STAGE@, 0x00, verUS,
+	"@M9T_VERSION@",
+	"@M9T_VERSION@, Mac9Tube for Mac OS 9"
+};
+
+resource 'vers' (2) {
+	0x@M9T_VERS_MAJOR@, 0x@M9T_VERS_MINOR@, @M9T_VERS_STAGE@, 0x00, verUS,
+	"@M9T_VERSION@",
+	"Mac9Tube @M9T_VERSION@"
+};

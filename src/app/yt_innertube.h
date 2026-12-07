@@ -1,0 +1,82 @@
+/* Native YouTube Innertube client for Mac9Tube (Mac OS 9).
+ * Uses Aura's non-blocking mbedTLS HTTP/HTTPS stack to search YouTube and
+ * resolve direct M4A (AAC) and H.264 MP4 streams with no external server. */
+#ifndef MAC9TUBE_YT_INNERTUBE_H
+#define MAC9TUBE_YT_INNERTUBE_H
+
+#include "net/net.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define YT_IOS_UA "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+#define YT_MAX_RESULTS 20
+
+typedef struct YtSearchItem {
+    char video_id[16];
+    char title[128];
+    char author[64];
+    char duration[16];
+} YtSearchItem;
+
+typedef struct YtSearchResult {
+    bool ok;
+    char error[128];
+    int count;
+    YtSearchItem items[YT_MAX_RESULTS];
+} YtSearchResult;
+
+typedef struct YtMediaInfo {
+    bool ok;
+    char error[160];
+    char video_id[16];
+    char title[128];
+    char author[64];
+    uint32_t length_sec;
+
+    /* Best direct M4A audio stream (itag 140 preferred, 139 fallback) */
+    char *audio_url;
+    uint64_t audio_len;
+    int audio_itag;
+
+    /* Best direct H.264 MP4 video stream (itag 133 240p / 134 360p / 160 144p / 18 muxed) */
+    char *video_url;
+    uint64_t video_len;
+    int video_itag;
+    char video_label[24];
+    bool video_is_muxed;
+} YtMediaInfo;
+
+typedef struct YtClient YtClient;
+
+/* Extracts an 11-character YouTube video ID from a URL or raw ID.
+ * Returns false when input is a free-text search query. */
+bool yt_extract_video_id(const char *input, char out_id[16]);
+
+void yt_media_info_free(YtMediaInfo *info);
+
+YtClient *yt_client_new(AuNet *net);
+void yt_client_free(YtClient *yt);
+void yt_client_cancel(YtClient *yt);
+bool yt_client_busy(const YtClient *yt);
+
+typedef void (*YtSearchDoneFn)(void *ctx, const YtSearchResult *res);
+typedef void (*YtPlayerDoneFn)(void *ctx, YtMediaInfo *info);
+
+/* Starts an async YouTube search (WEB Innertube). Calls cb on completion. */
+bool yt_client_search(YtClient *yt, const char *query, YtSearchDoneFn cb, void *ctx);
+
+/* Starts an async YouTube player lookup (IOS Innertube). Transfers ownership
+ * of *info strings to cb (caller must call yt_media_info_free(info)). */
+bool yt_client_resolve(YtClient *yt, const char *video_id, YtPlayerDoneFn cb, void *ctx);
+
+/* Call once per event-loop turn to fire deferred completion callbacks safely
+ * outside au_net_pump(). */
+void yt_client_idle(YtClient *yt);
+
+/* Host/unit-testable parsers. */
+void yt_parse_search_json(const char *json, size_t len, YtSearchResult *out);
+void yt_parse_player_json(const char *video_id, const char *json, size_t len, YtMediaInfo *out);
+
+#endif
