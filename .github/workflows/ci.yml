@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RETRO68_DEPS: >-
+    cmake ninja-build g++ libgmp-dev libmpfr-dev libmpc-dev
+    libboost-all-dev bison flex texinfo ruby
+
+jobs:
+  host:
+    name: Host tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake ninja-build
+      - name: Build and run host tests
+        run: ./build.sh host
+
+  toolchain:
+    name: Retro68 toolchain
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    concurrency:
+      group: toolchain-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Look for Retro68 in cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/opt/retro68
+          key: retro68-${{ runner.os }}-${{ hashFiles('toolchain/build.sh') }}
+          lookup-only: true
+      - name: Install Retro68 dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q $RETRO68_DEPS
+      - name: Build Retro68
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: toolchain/build.sh
+      - name: Save Retro68 to cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/opt/retro68
+          key: retro68-${{ runner.os }}-${{ hashFiles('toolchain/build.sh') }}
+
+  ppc:
+    name: Mac OS 9 PPC build
+    needs: [host, toolchain]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore Retro68 toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/opt/retro68
+          key: retro68-${{ runner.os }}-${{ hashFiles('toolchain/build.sh') }}
+          fail-on-cache-miss: true
+      - name: Install runtime deps
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q $RETRO68_DEPS
+      - name: Stamp CI version
+        id: meta
+        run: |
+          base=$(tools/version.sh)
+          maj_min="${base%.*}"
+          ver="${maj_min}.${GITHUB_RUN_NUMBER}"
+          sed -i "s/^#define MAC9TUBE_VERSION \"[^\"]*\"/#define MAC9TUBE_VERSION \"${ver}\"/" src/app/version.h
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Building Mac9Tube $ver"
+      - name: Build Mac9Tube for Mac OS 9
+        run: ./build.sh ppc
+      - name: Upload Mac9Tube artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Mac9Tube-${{ steps.meta.outputs.version }}
+          path: |
+            build/ppc/dist/Mac9Tube-${{ steps.meta.outputs.version }}.app.bin
+            build/ppc/dist/Mac9Tube-${{ steps.meta.outputs.version }}.hqx
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: ppc
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 20
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.ppc.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          SHORT="${SHA:0:7}"
+          TAG="v${VERSION}"
+          APP="artifacts/Mac9Tube-${VERSION}.app.bin"
+          HQX="artifacts/Mac9Tube-${VERSION}.hqx"
+          NOTES=$(printf "## Mac9Tube %s (%s)\n\nStandalone YouTube M4A audio & MP4 video streamer for PowerPC Mac OS 9.\n" "$VERSION" "$SHORT")
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APP" "$HQX" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$APP" "$HQX" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$SHA" \
+              --title "Mac9Tube ${VERSION} (${SHORT})" \
+              --notes "$NOTES"
+          fi
