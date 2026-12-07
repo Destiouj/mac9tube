@@ -341,9 +341,10 @@ struct QtStream {
     char err_msg[160];
     char status_msg[160];
 
-    /* QuickTime objects (current + preloaded next segment!) */
+    /* QuickTime objects (current + 2 preloaded segments ahead = ~30s buffer) */
     QtRamMovie cur_rm;
     QtRamMovie next_rm;
+    QtRamMovie next2_rm;
     QtMC mc;
     bool mc_visible;
     bool movie_finished;
@@ -521,6 +522,7 @@ static void set_error(QtStream *q, const char *msg)
         }
         dispose_ram_movie(&q->cur_rm);
         dispose_ram_movie(&q->next_rm);
+        dispose_ram_movie(&q->next2_rm);
         SetPort(saved);
     }
     close_fs_win(q);
@@ -1007,9 +1009,13 @@ static bool activate_ram_movie(QtStream *q, QtRamMovie *rm, int seg_idx)
 
     update_playing_status(q);
 
-    /* Immediately start background prefetching the next segment */
-    if (q->mode != PM_FULL_RAM && q->cur_seg_idx + 1 < q->total_segs && !q->next_rm.movie && !q->xfer)
-        start_segment_fetch(q, q->cur_seg_idx + 1);
+    /* Immediately start background prefetching up to 2 segments (~30s) ahead */
+    if (q->mode != PM_FULL_RAM && !q->xfer) {
+        if (!q->next_rm.movie && q->cur_seg_idx + 1 < q->total_segs)
+            start_segment_fetch(q, q->cur_seg_idx + 1);
+        else if (!q->next2_rm.movie && q->cur_seg_idx + 2 < q->total_segs)
+            start_segment_fetch(q, q->cur_seg_idx + 2);
+    }
     return true;
 }
 
@@ -1264,8 +1270,14 @@ static void commit_built_segment(QtStream *q, const uint8_t *moov, size_t moov_l
         activate_ram_movie(q, &rm, seg_idx);
     } else {
         /* Background prefetch completed while cur_rm is still playing! */
-        dispose_ram_movie(&q->next_rm);
-        q->next_rm = rm;
+        if (!q->next_rm.movie && seg_idx == q->cur_seg_idx + 1) {
+            q->next_rm = rm;
+            if (q->cur_seg_idx + 2 < q->total_segs && !q->next2_rm.movie && !q->xfer)
+                start_segment_fetch(q, q->cur_seg_idx + 2);
+        } else {
+            dispose_ram_movie(&q->next2_rm);
+            q->next2_rm = rm;
+        }
     }
 }
 
@@ -1449,6 +1461,7 @@ void qt_stream_stop(QtStream *q)
         }
         dispose_ram_movie(&q->cur_rm);
         dispose_ram_movie(&q->next_rm);
+        dispose_ram_movie(&q->next2_rm);
         SetPort(saved);
     }
     close_fs_win(q);
@@ -1606,7 +1619,10 @@ void qt_stream_idle(QtStream *q)
         if (done) {
             if (q->mode != PM_FULL_RAM && q->cur_seg_idx + 1 < q->total_segs) {
                 if (q->next_rm.movie) {
-                    activate_ram_movie(q, &q->next_rm, q->cur_seg_idx + 1);
+                    QtRamMovie ready = q->next_rm;
+                    q->next_rm = q->next2_rm;
+                    memset(&q->next2_rm, 0, sizeof q->next2_rm);
+                    activate_ram_movie(q, &ready, q->cur_seg_idx + 1);
                 } else {
                     q->state = ST_WAIT_NEXT_SEG;
                     set_status(q, "Buffering next segment...");

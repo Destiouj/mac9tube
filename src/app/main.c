@@ -982,7 +982,8 @@ int main(void)
         }
 
         unsigned long now = TickCount();
-        bool pump_net = !playing || urgent_net || (now - last_bg_net_tick) >= 3UL;
+        bool has_net_work = (g_app.net && au_net_active(g_app.net) > 0);
+        bool pump_net = !playing || urgent_net || has_net_work || (now - last_bg_net_tick) >= 3UL;
         if (pump_net) {
             last_bg_net_tick = now;
             if (g_app.entropy)
