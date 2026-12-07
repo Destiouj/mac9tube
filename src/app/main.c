@@ -502,8 +502,8 @@ static void draw_window(void)
 
 static void handle_menu(long choice)
 {
-    short menu = HiWord(choice);
-    short item = LoWord(choice);
+    short menu = (short)((choice >> 16) & 0xFFFF);
+    short item = (short)(choice & 0xFFFF);
     if (menu == 0)
         return;
 

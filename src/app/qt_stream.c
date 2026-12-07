@@ -955,7 +955,7 @@ void qt_stream_progress(const QtStream *q, uint32_t *done_kb, uint32_t *total_kb
         *total_kb = q ? (uint32_t)(q->track_total / 1024u) : 0;
 }
 
-static OSErr copy_fsspec(const FSSpec *src, const FSSpec *dst, uint64_t *out_bytes)
+static OSErr copy_fsspec(FSSpec *src, FSSpec *dst, uint64_t *out_bytes)
 {
     short sref = 0, dref = 0;
     OSErr err = FSpOpenDF(src, fsRdPerm, &sref);
