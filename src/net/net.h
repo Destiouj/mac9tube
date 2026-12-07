@@ -124,6 +124,10 @@ void au_net_set_roots(AuNet *net, const AuRootStore *roots);
  * timeouts. Cheap when nothing is ready. Returns true if anything
  * happened (the shell may then pump again before sleeping). */
 bool au_net_pump(AuNet *net);
+/* Time-sliced variant of au_net_pump() that caps per-transfer steps and
+ * per-connection TLS/socket I/O rounds so cooperative video playback never
+ * stalls behind large TLS decryption bursts. */
+bool au_net_pump_budget(AuNet *net, int max_steps, int max_io_rounds);
 /* Transfers in progress (the shell polls faster while there are any). */
 int au_net_active(const AuNet *net);
 /* Closes idle pooled connections (for example before sleep or quit). */

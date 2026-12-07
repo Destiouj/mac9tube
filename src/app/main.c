@@ -931,12 +931,13 @@ int main(void)
     g_app.running = true;
     g_app.active = true;
     unsigned long last_ctrl_tick = 0;
-    unsigned long last_bg_net_tick = 0;
 
     while (g_app.running) {
         bool playing = qt_stream_is_playing(g_app.qt);
-        bool urgent_net = qt_stream_is_downloading(g_app.qt) || yt_client_busy(g_app.yt) || updater_busy() ||
-                          local_proxy_needs_net(g_app.proxy);
+        bool prebuf = qt_stream_is_prebuffering(g_app.qt);
+        bool dl = qt_stream_is_downloading(g_app.qt);
+        bool proxy_miss = local_proxy_needs_net(g_app.proxy);
+        bool urgent_net = dl || prebuf || yt_client_busy(g_app.yt) || updater_busy() || proxy_miss;
         bool hot = urgent_net || playing || local_proxy_busy(g_app.proxy) ||
                    (g_app.net && au_net_active(g_app.net) > 0);
         EventRecord ev;
@@ -987,22 +988,27 @@ int main(void)
         }
 
         /* Always drive local 127.0.0.1 loopback immediately from RAM cache.
-         * Pace background TLS 1.3 refills gently during video playback so
-         * mbedTLS decryption never starves QuickTime H.264 frame decoding. */
+         * During active video playback, time-slice TLS 1.3 decryption into
+         * tiny per-tick budgets (~8 KB / ~1-2 ms) so mbedTLS never causes
+         * multi-frame freezes while keeping ~480 KB/s sustained refill. */
         if (g_app.proxy)
             local_proxy_idle(g_app.proxy);
 
         unsigned long now = TickCount();
-        bool pump_net = !playing || urgent_net || (now - last_bg_net_tick) >= 3UL;
-        if (pump_net) {
-            last_bg_net_tick = now;
-            if (g_app.entropy)
-                au_mac_entropy_idle(g_app.entropy);
-            if (g_app.net)
+        if (g_app.entropy)
+            au_mac_entropy_idle(g_app.entropy);
+        if (g_app.net) {
+            if (playing && g_app.want_video && !prebuf && !dl && !yt_client_busy(g_app.yt) && !updater_busy()) {
+                if (proxy_miss)
+                    au_net_pump_budget(g_app.net, 4, 4);
+                else
+                    au_net_pump_budget(g_app.net, 1, 2);
+            } else {
                 au_net_pump(g_app.net);
-            if (g_app.ot)
-                au_ot_net_idle(g_app.ot);
+            }
         }
+        if (g_app.ot)
+            au_ot_net_idle(g_app.ot);
 
         if (g_app.yt)
             yt_client_idle(g_app.yt);

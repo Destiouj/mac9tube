@@ -1,13 +1,20 @@
-/* Crash-free Open Transport 127.0.0.1 HTTP-to-HTTPS Range proxy with 1 MB RAM
- * read-ahead cache per route.
+/* Crash-free Open Transport 127.0.0.1 HTTP-to-HTTPS Range proxy with
+ * 2-slot anchor-safe RAM read-ahead cache per route.
  *
- * Key safety & speed rules:
- *   1. HTTP callbacks (up_response/up_data/up_done) NEVER call reset_worker(),
- *      OTCloseProviderPriv(), or OTSnd() — they only update the route cache
- *      and flags; local_proxy_idle() drives all OT I/O.
- *   2. Each route maintains a 1 MB sliding read-ahead window in RAM so
- *      QuickTime 6's sequential Range requests are answered in <1 ms with
- *      zero TLS handshake stalls. */
+ * Key safety & video-smoothness rules:
+ *   1. HTTP callbacks (slot_cb_response/slot_cb_data/slot_cb_done) NEVER call
+ *      reset_worker(), OTCloseProviderPriv(), or OTSnd() — they only update
+ *      the slot buffer and flags; local_proxy_idle() drives all OT I/O.
+ *   2. Each route has two independent cache windows:
+ *        - Slot 0 (main): 2 MB for video/muxed (1 MB for audio), anchored to
+ *          the slowest active worker in the window so interleaved audio+video
+ *          connections on muxed MP4 (itag 18) share ONE upstream HTTPS stream
+ *          with zero cache-thrash and zero TLS reconnect storms.
+ *        - Slot 1 (side): 512 KB (256 KB audio) for out-of-window probes or
+ *          divergent track reads, so probes never wipe Slot 0 or cancel its
+ *          HTTP/1.1 Keep-Alive TLS 1.3 connection.
+ *   3. Flow-controlled workers (send_buf >= 64 KB) never trigger cache
+ *      evictions or upstream fetches. */
 #include "local_proxy.h"
 
 #include "core/core.h"
@@ -19,9 +26,15 @@
 enum {
     kProxyRoutes = 2,
     kProxyWorkers = 6,
-    kRouteCacheCap = 2048u * 1024u, /* 2 MB sliding read-ahead cache per route */
-    kRouteFetchChunk = 128u * 1024u, /* smaller TLS bursts so H.264 playback never stalls */
-    kRouteRefillLow = 768u * 1024u,
+    kRouteSlots = 2,
+    kSlotMainVidCap = 2048u * 1024u, /* 2 MB main window for video/muxed route 0 */
+    kSlotSideVidCap = 512u * 1024u,  /* 512 KB side window for route 0 probes/2nd track */
+    kSlotMainAudCap = 1024u * 1024u, /* 1 MB main window for audio route 1 */
+    kSlotSideAudCap = 256u * 1024u,  /* 256 KB side window for route 1 probes */
+    kRouteFetchChunk = 384u * 1024u, /* 384 KB HTTP/1.1 Keep-Alive chunks */
+    kRouteSideChunk = 192u * 1024u,
+    kRouteRefillLow = 1024u * 1024u, /* keep >= 1 MB buffered ahead in main video slot */
+    kRouteBehindKeep = 512u * 1024u, /* keep up to 512 KB behind lead worker for A/V sync */
     kProxySendSlice = 65536u
 };
 
@@ -45,6 +58,23 @@ typedef enum {
     WS_ZOMBIE
 } WorkerState;
 
+struct ProxyRoute;
+
+typedef struct ProxySlot {
+    uint8_t *buf;
+    size_t cap;
+    uint64_t start;
+    size_t len;
+
+    AuHttpTransfer *xfer;
+    uint64_t fetch_start;
+    uint64_t fetch_end; /* inclusive target end */
+    bool fetch_err;
+    unsigned long last_hit_tick;
+    struct ProxyRoute *route;
+    int slot_idx;
+} ProxySlot;
+
 typedef struct ProxyRoute {
     bool active;
     char *url;
@@ -52,16 +82,7 @@ typedef struct ProxyRoute {
     char mime[48];
     uint64_t total_len;
 
-    /* Sliding 1 MB read-ahead cache [cache_start, cache_start + cache_len) */
-    uint8_t *cache;
-    uint64_t cache_start;
-    size_t cache_len;
-
-    /* Active upstream HTTPS prefetch into cache */
-    AuHttpTransfer *xfer;
-    uint64_t fetch_start;
-    uint64_t fetch_got;
-    bool fetch_err;
+    ProxySlot slots[kRouteSlots];
     struct LocalProxy *owner;
     int idx;
 } ProxyRoute;
@@ -167,40 +188,115 @@ static pascal void worker_notify(void *ctx, AuOtEvent code, AuOtResult result, v
     }
 }
 
-/* ---- Upstream route read-ahead cache ---- */
+/* ---- Upstream 2-slot anchor-safe read-ahead cache ---- */
 
-static void start_route_fetch(ProxyRoute *rt, uint64_t offset)
+static void slot_cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *r);
+static void slot_cb_data(void *ctx, AuHttpTransfer *t, const void *data, size_t len);
+static void slot_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err);
+
+static ProxySlot *find_slot_covering(ProxyRoute *rt, uint64_t off, bool touch)
 {
-    LocalProxy *p = rt->owner;
-    if (!p || !p->net || !rt->active || !rt->url || rt->xfer)
+    for (int s = 0; s < kRouteSlots; s++) {
+        ProxySlot *sl = &rt->slots[s];
+        if (sl->buf && sl->len > 0 && off >= sl->start && off < sl->start + sl->len) {
+            if (touch)
+                sl->last_hit_tick = TickCount();
+            return sl;
+        }
+    }
+    return NULL;
+}
+
+static const ProxySlot *find_slot_covering_const(const ProxyRoute *rt, uint64_t off)
+{
+    for (int s = 0; s < kRouteSlots; s++) {
+        const ProxySlot *sl = &rt->slots[s];
+        if (sl->buf && sl->len > 0 && off >= sl->start && off < sl->start + sl->len)
+            return sl;
+    }
+    return NULL;
+}
+
+static bool slot_is_fetching_for(const ProxySlot *sl, uint64_t off)
+{
+    if (!sl->xfer)
+        return false;
+    if (off >= sl->fetch_start && off <= sl->fetch_end)
+        return true;
+    uint64_t c_end = sl->start + sl->len;
+    if (off >= sl->start && off >= c_end && (off - c_end) < kRouteFetchChunk && off < sl->start + sl->cap)
+        return true;
+    return false;
+}
+
+static bool slot_has_active_worker(const LocalProxy *p, const ProxyRoute *rt, const ProxySlot *sl)
+{
+    if (!sl->buf || (sl->len == 0 && !sl->xfer))
+        return false;
+    uint64_t hi = sl->start + sl->cap;
+    for (int i = 0; i < kProxyWorkers; i++) {
+        const ProxyWorker *w = &p->workers[i];
+        if (w->state == WS_SERVING && w->session_id == p->session_id && w->route_idx == rt->idx) {
+            if (w->cur_off >= sl->start && w->cur_off < hi)
+                return true;
+        }
+    }
+    return false;
+}
+
+static void start_slot_fetch(LocalProxy *p, ProxyRoute *rt, ProxySlot *sl, uint64_t anchor_off)
+{
+    if (!p || !p->net || !rt->active || !rt->url || !sl->buf || sl->xfer)
         return;
-    if (rt->total_len > 0 && offset >= rt->total_len)
+    if (rt->total_len > 0 && anchor_off >= rt->total_len)
         return;
 
-    /* Reset cache window if offset is outside [cache_start, cache_start + cache_len] */
-    if (offset < rt->cache_start || offset > rt->cache_start + rt->cache_len) {
-        rt->cache_start = offset;
-        rt->cache_len = 0;
-    } else if (offset > rt->cache_start) {
-        /* Slide already-consumed prefix out to make room for new read-ahead */
-        size_t drop = (size_t)(offset - rt->cache_start);
-        if (drop > 0 && drop < rt->cache_len) {
-            memmove(rt->cache, rt->cache + drop, rt->cache_len - drop);
-            rt->cache_len -= drop;
-            rt->cache_start = offset;
-        } else if (drop >= rt->cache_len) {
-            rt->cache_start = offset;
-            rt->cache_len = 0;
+    size_t chunk_sz = (sl->slot_idx == 0) ? kRouteFetchChunk : kRouteSideChunk;
+    if (chunk_sz > sl->cap)
+        chunk_sz = sl->cap;
+
+    /* Reset window if anchor_off is outside [start, start + len] */
+    if (anchor_off < sl->start || anchor_off > sl->start + sl->len) {
+        sl->start = anchor_off;
+        sl->len = 0;
+    } else if (sl->cap - sl->len < chunk_sz) {
+        /* Only compact/slide when buffer room drops below one chunk, and
+         * NEVER evict bytes still needed by a slower active worker in this
+         * window (critical for 2-track muxed MP4 itag 18!). */
+        uint64_t keep_from = anchor_off;
+        uint64_t behind = (sl->slot_idx == 0) ? kRouteBehindKeep : (sl->cap / 4u);
+        if (keep_from > sl->start + behind)
+            keep_from -= behind;
+        else
+            keep_from = sl->start;
+
+        for (int i = 0; i < kProxyWorkers; i++) {
+            const ProxyWorker *w = &p->workers[i];
+            if (w->state == WS_SERVING && w->session_id == p->session_id && w->route_idx == rt->idx) {
+                if (w->cur_off >= sl->start && w->cur_off < keep_from)
+                    keep_from = w->cur_off;
+            }
+        }
+        if (keep_from > sl->start) {
+            size_t drop = (size_t)(keep_from - sl->start);
+            if (drop < sl->len) {
+                memmove(sl->buf, sl->buf + drop, sl->len - drop);
+                sl->len -= drop;
+                sl->start = keep_from;
+            } else {
+                sl->start = keep_from;
+                sl->len = 0;
+            }
         }
     }
 
-    uint64_t start = rt->cache_start + rt->cache_len;
+    uint64_t start = sl->start + sl->len;
     if (rt->total_len > 0 && start >= rt->total_len)
         return;
-    size_t room = kRouteCacheCap - rt->cache_len;
+    size_t room = sl->cap - sl->len;
     if (room < 65536u)
         return;
-    uint64_t want = kRouteFetchChunk;
+    uint64_t want = chunk_sz;
     if (want > room)
         want = room;
     uint64_t end = start + want - 1u;
@@ -219,31 +315,81 @@ static void start_route_fetch(ProxyRoute *rt, uint64_t offset)
 
     AuHttpCallbacks cb;
     memset(&cb, 0, sizeof cb);
-    cb.ctx = rt;
+    cb.ctx = sl;
+    cb.response = slot_cb_response;
+    cb.data = slot_cb_data;
+    cb.done = slot_cb_done;
 
-    /* Forward declarations */
-    void route_cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *r);
-    void route_cb_data(void *ctx, AuHttpTransfer *t, const void *data, size_t len);
-    void route_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err);
-    cb.response = route_cb_response;
-    cb.data = route_cb_data;
-    cb.done = route_cb_done;
-
-    rt->fetch_start = start;
-    rt->fetch_got = 0;
-    rt->fetch_err = false;
-    rt->xfer = au_http_start(p->net, &rq, &cb);
+    sl->fetch_start = start;
+    sl->fetch_end = end;
+    sl->fetch_err = false;
+    sl->last_hit_tick = TickCount();
+    sl->xfer = au_http_start(p->net, &rq, &cb);
     au_http_request_free(&rq);
 }
 
-void route_cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *r)
+static void request_miss_fetch(LocalProxy *p, ProxyRoute *rt, uint64_t off, bool allow_cancel)
 {
-    ProxyRoute *rt = ctx;
-    if (!rt || t != rt->xfer)
+    if (find_slot_covering(rt, off, false) != NULL)
         return;
+    for (int s = 0; s < kRouteSlots; s++) {
+        if (slot_is_fetching_for(&rt->slots[s], off))
+            return;
+    }
+
+    /* If off sits right at the tail of an idle slot that has room, extend it. */
+    for (int s = 0; s < kRouteSlots; s++) {
+        ProxySlot *sl = &rt->slots[s];
+        if (sl->buf && !sl->xfer && off == sl->start + sl->len) {
+            start_slot_fetch(p, rt, sl, off);
+            return;
+        }
+    }
+
+    ProxySlot *s0 = &rt->slots[0];
+    ProxySlot *s1 = &rt->slots[1];
+    bool a0 = slot_has_active_worker(p, rt, s0);
+    bool a1 = slot_has_active_worker(p, rt, s1);
+
+    ProxySlot *pick = NULL;
+    if (!a0 && !s0->xfer)
+        pick = s0;
+    else if (!a1 && !s1->xfer)
+        pick = s1;
+    else if (!a1)
+        pick = s1;
+    else if (!a0)
+        pick = s0;
+    else if (!s1->xfer)
+        pick = s1;
+    else if (!s0->xfer)
+        pick = s0;
+    else
+        pick = (s1->last_hit_tick <= s0->last_hit_tick) ? s1 : s0;
+
+    if (pick->xfer) {
+        if (!allow_cancel)
+            return;
+        /* Only kill an active Keep-Alive transfer if the seek is far away
+         * and nobody else is actively reading from this slot. */
+        if (slot_has_active_worker(p, rt, pick))
+            return;
+        au_http_cancel(pick->xfer);
+        pick->xfer = NULL;
+    }
+
+    start_slot_fetch(p, rt, pick, off);
+}
+
+static void slot_cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *r)
+{
+    ProxySlot *sl = ctx;
+    if (!sl || !sl->route || t != sl->xfer)
+        return;
+    ProxyRoute *rt = sl->route;
     if (r->status < 200 || r->status >= 300) {
-        rt->fetch_err = true;
-        rt->xfer = NULL;
+        sl->fetch_err = true;
+        sl->xfer = NULL;
         au_http_cancel(t);
         return;
     }
@@ -257,28 +403,31 @@ void route_cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *r)
     }
 }
 
-void route_cb_data(void *ctx, AuHttpTransfer *t, const void *data, size_t len)
+static void slot_cb_data(void *ctx, AuHttpTransfer *t, const void *data, size_t len)
 {
-    ProxyRoute *rt = ctx;
-    if (!rt || t != rt->xfer || rt->fetch_err || !rt->cache || len == 0)
+    ProxySlot *sl = ctx;
+    if (!sl || t != sl->xfer || sl->fetch_err || !sl->buf || len == 0)
         return;
-    size_t room = kRouteCacheCap - rt->cache_len;
+    size_t room = sl->cap - sl->len;
     size_t copy = len > room ? room : len;
     if (copy > 0) {
-        memcpy(rt->cache + rt->cache_len, data, copy);
-        rt->cache_len += copy;
-        rt->fetch_got += copy;
+        memcpy(sl->buf + sl->len, data, copy);
+        sl->len += copy;
+    }
+    if (sl->len >= sl->cap && copy < len) {
+        sl->xfer = NULL;
+        au_http_cancel(t);
     }
 }
 
-void route_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
+static void slot_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
 {
-    ProxyRoute *rt = ctx;
-    if (!rt || t != rt->xfer)
+    ProxySlot *sl = ctx;
+    if (!sl || t != sl->xfer)
         return;
-    rt->xfer = NULL;
+    sl->xfer = NULL;
     if (err != AU_NET_OK)
-        rt->fetch_err = true;
+        sl->fetch_err = true;
 }
 
 /* ---- Worker lifecycle ---- */
@@ -434,15 +583,9 @@ static void handle_worker_req(LocalProxy *p, ProxyWorker *w)
 
     w->state = WS_SERVING;
 
-    /* Ensure read-ahead cache covers or starts fetching at cur_off */
-    uint64_t c_end = rt->cache_start + rt->cache_len;
-    if (w->cur_off < rt->cache_start || w->cur_off >= c_end) {
-        if (rt->xfer) {
-            au_http_cancel(rt->xfer);
-            rt->xfer = NULL;
-        }
-        start_route_fetch(rt, w->cur_off);
-    }
+    /* Ensure one of the route's cache slots covers or fetches cur_off without
+     * wiping an active main stream used by another worker. */
+    request_miss_fetch(p, rt, w->cur_off, true);
 }
 
 /* ---- Listener setup ---- */
@@ -473,6 +616,17 @@ static void start_listen_bind(LocalProxy *p, uint16_t port)
 
 /* ---- Public API ---- */
 
+static void init_route_ptrs(LocalProxy *p, int idx)
+{
+    ProxyRoute *rt = &p->routes[idx];
+    rt->owner = p;
+    rt->idx = idx;
+    for (int s = 0; s < kRouteSlots; s++) {
+        rt->slots[s].route = rt;
+        rt->slots[s].slot_idx = s;
+    }
+}
+
 LocalProxy *local_proxy_new(AuOtNet *ot, AuNet *net)
 {
     if (!ot || !net)
@@ -491,10 +645,8 @@ LocalProxy *local_proxy_new(AuOtNet *ot, AuNet *net)
     if (HoldMemory(p, sizeof *p) == noErr)
         p->held = true;
 
-    for (int i = 0; i < kProxyRoutes; i++) {
-        p->routes[i].owner = p;
-        p->routes[i].idx = i;
-    }
+    for (int i = 0; i < kProxyRoutes; i++)
+        init_route_ptrs(p, i);
     for (int i = 0; i < kProxyWorkers; i++)
         p->workers[i].owner = p;
 
@@ -518,15 +670,18 @@ void local_proxy_clear(LocalProxy *p)
         return;
     for (int i = 0; i < kProxyRoutes; i++) {
         ProxyRoute *rt = &p->routes[i];
-        if (rt->xfer) {
-            au_http_cancel(rt->xfer);
-            rt->xfer = NULL;
+        for (int s = 0; s < kRouteSlots; s++) {
+            ProxySlot *sl = &rt->slots[s];
+            if (sl->xfer) {
+                au_http_cancel(sl->xfer);
+                sl->xfer = NULL;
+            }
+            au_free(sl->buf);
+            sl->buf = NULL;
         }
         au_free(rt->url);
-        au_free(rt->cache);
         memset(rt, 0, sizeof *rt);
-        rt->owner = p;
-        rt->idx = i;
+        init_route_ptrs(p, i);
     }
     for (int i = 0; i < kProxyWorkers; i++) {
         ProxyWorker *w = &p->workers[i];
@@ -574,24 +729,35 @@ void local_proxy_set_stream(LocalProxy *p, int route_idx, const char *https_url,
     if (!p || route_idx < 0 || route_idx >= kProxyRoutes || !https_url || !https_url[0])
         return;
     ProxyRoute *rt = &p->routes[route_idx];
-    if (rt->xfer) {
-        au_http_cancel(rt->xfer);
-        rt->xfer = NULL;
+    for (int s = 0; s < kRouteSlots; s++) {
+        ProxySlot *sl = &rt->slots[s];
+        if (sl->xfer) {
+            au_http_cancel(sl->xfer);
+            sl->xfer = NULL;
+        }
+        size_t want_cap = (route_idx == 0) ? (s == 0 ? kSlotMainVidCap : kSlotSideVidCap)
+                                           : (s == 0 ? kSlotMainAudCap : kSlotSideAudCap);
+        if (!sl->buf || sl->cap != want_cap) {
+            au_free(sl->buf);
+            sl->buf = au_alloc(want_cap);
+            sl->cap = sl->buf ? want_cap : 0;
+        }
+        sl->start = 0;
+        sl->len = 0;
+        sl->fetch_start = 0;
+        sl->fetch_end = 0;
+        sl->fetch_err = false;
+        sl->last_hit_tick = 0;
     }
     au_free(rt->url);
-    if (!rt->cache)
-        rt->cache = au_alloc(kRouteCacheCap);
     rt->url = au_strndup(https_url, strlen(https_url));
     snprintf(rt->ua, sizeof rt->ua, "%s", user_agent ? user_agent : "");
     snprintf(rt->mime, sizeof rt->mime, "%s", (mime && mime[0]) ? mime : "video/mp4");
     rt->total_len = total_len;
-    rt->cache_start = 0;
-    rt->cache_len = 0;
-    rt->fetch_err = false;
     rt->active = true;
 
-    /* Immediately pre-warm the first 512 KB into RAM before QuickTime even asks */
-    start_route_fetch(rt, 0);
+    /* Immediately begin pre-warming Slot 0 from byte 0 before QuickTime asks. */
+    start_slot_fetch(p, rt, &rt->slots[0], 0);
 }
 
 bool local_proxy_ready(const LocalProxy *p) { return p && p->lstate == LS_LISTENING && p->port != 0; }
@@ -607,6 +773,16 @@ bool local_proxy_route_url(const LocalProxy *p, int route_idx, char *out, size_t
     return true;
 }
 
+size_t local_proxy_cached_bytes(const LocalProxy *p, int route_idx)
+{
+    if (!p || route_idx < 0 || route_idx >= kProxyRoutes)
+        return 0;
+    const ProxyRoute *rt = &p->routes[route_idx];
+    if (!rt->active)
+        return 0;
+    return rt->slots[0].len;
+}
+
 bool local_proxy_busy(const LocalProxy *p)
 {
     if (!p)
@@ -614,8 +790,10 @@ bool local_proxy_busy(const LocalProxy *p)
     if (p->lstate == LS_OPENING || p->lstate == LS_BINDING || p->accepting_idx >= 0)
         return true;
     for (int i = 0; i < kProxyRoutes; i++) {
-        if (p->routes[i].xfer != NULL)
-            return true;
+        for (int s = 0; s < kRouteSlots; s++) {
+            if (p->routes[i].slots[s].xfer != NULL)
+                return true;
+        }
     }
     for (int i = 0; i < kProxyWorkers; i++) {
         WorkerState st = p->workers[i].state;
@@ -625,18 +803,17 @@ bool local_proxy_busy(const LocalProxy *p)
     return false;
 }
 
-/* True when a QuickTime worker is actively blocked waiting for uncached bytes. */
+/* True ONLY when a non-flow-controlled QuickTime worker is blocked on uncached bytes. */
 bool local_proxy_needs_net(const LocalProxy *p)
 {
     if (!p)
         return false;
     for (int i = 0; i < kProxyWorkers; i++) {
         const ProxyWorker *w = &p->workers[i];
-        if (w->state == WS_SERVING && w->session_id == p->session_id && w->route_idx >= 0 &&
-            w->route_idx < kProxyRoutes) {
+        if (w->state == WS_SERVING && (w->send_buf.len - w->send_off) < 65536u && w->session_id == p->session_id &&
+            w->route_idx >= 0 && w->route_idx < kProxyRoutes) {
             const ProxyRoute *rt = &p->routes[w->route_idx];
-            uint64_t c_end = rt->cache_start + rt->cache_len;
-            if (w->cur_off < rt->cache_start || w->cur_off >= c_end)
+            if (rt->active && find_slot_covering_const(rt, w->cur_off) == NULL)
                 return true;
         }
     }
@@ -732,7 +909,7 @@ void local_proxy_idle(LocalProxy *p)
         }
     }
 
-    /* 5. Pump active workers from route RAM caches */
+    /* 5. Pump active workers from route RAM cache slots */
     for (int i = 0; i < kProxyWorkers; i++) {
         ProxyWorker *w = &p->workers[i];
 
@@ -793,15 +970,15 @@ void local_proxy_idle(LocalProxy *p)
                 w->state = WS_DRAINING;
                 continue;
             }
-            if (rt->fetch_err) {
-                reset_worker(p, w, true);
-                continue;
-            }
 
-            uint64_t c_end = rt->cache_start + rt->cache_len;
-            if (w->cur_off >= rt->cache_start && w->cur_off < c_end && w->send_buf.len < 65536u) {
-                size_t off_in_cache = (size_t)(w->cur_off - rt->cache_start);
-                size_t avail = rt->cache_len - off_in_cache;
+            /* Never feed or trigger cache evictions for a flow-controlled worker. */
+            if ((w->send_buf.len - w->send_off) >= 65536u)
+                continue;
+
+            ProxySlot *sl = find_slot_covering(rt, w->cur_off, true);
+            if (sl) {
+                size_t off_in_slot = (size_t)(w->cur_off - sl->start);
+                size_t avail = sl->len - off_in_slot;
                 if (w->req_end != UINT64_MAX) {
                     uint64_t rem = w->req_end - w->cur_off + 1u;
                     if (avail > rem)
@@ -810,17 +987,16 @@ void local_proxy_idle(LocalProxy *p)
                 if (avail > kProxySendSlice)
                     avail = kProxySendSlice;
                 if (avail > 0) {
-                    queue_send(w, rt->cache + off_in_cache, avail);
+                    queue_send(w, sl->buf + off_in_slot, avail);
                     w->cur_off += avail;
                     flush_worker_send(p, w);
                 }
-                /* Trigger background read-ahead when <384 KB left ahead in cache */
-                if (!rt->xfer && (c_end - w->cur_off) < kRouteRefillLow &&
-                    (rt->total_len == 0 || c_end < rt->total_len)) {
-                    start_route_fetch(rt, w->cur_off);
+            } else {
+                if (rt->slots[0].fetch_err && rt->slots[1].fetch_err) {
+                    reset_worker(p, w, true);
+                    continue;
                 }
-            } else if (!rt->xfer && (w->cur_off < rt->cache_start || w->cur_off >= c_end)) {
-                start_route_fetch(rt, w->cur_off);
+                request_miss_fetch(p, rt, w->cur_off, false);
             }
             continue;
         }
@@ -850,6 +1026,61 @@ void local_proxy_idle(LocalProxy *p)
                         reset_worker(p, w, true);
                     }
                 }
+            }
+        }
+    }
+
+    /* 6. Proactive background read-ahead fill so caches stay full (1+ MB ahead)
+     *    over HTTP/1.1 Keep-Alive even between worker reads and during startup. */
+    for (int i = 0; i < kProxyRoutes; i++) {
+        ProxyRoute *rt = &p->routes[i];
+        if (!rt->active)
+            continue;
+
+        ProxySlot *s0 = &rt->slots[0];
+        if (s0->buf && !s0->xfer && !s0->fetch_err) {
+            uint64_t c_end = s0->start + s0->len;
+            if (rt->total_len == 0 || c_end < rt->total_len) {
+                uint64_t lead = s0->start;
+                bool has_w = false;
+                for (int k = 0; k < kProxyWorkers; k++) {
+                    const ProxyWorker *w = &p->workers[k];
+                    if (w->state == WS_SERVING && w->session_id == p->session_id && w->route_idx == i) {
+                        if (w->cur_off >= s0->start && w->cur_off <= c_end) {
+                            if (!has_w || w->cur_off > lead) {
+                                lead = w->cur_off;
+                                has_w = true;
+                            }
+                        }
+                    }
+                }
+                uint64_t ahead = (c_end > lead) ? (c_end - lead) : 0;
+                size_t refill_low = (i == 0) ? kRouteRefillLow : (kRouteRefillLow / 2u);
+                if (ahead < refill_low)
+                    start_slot_fetch(p, rt, s0, has_w ? lead : s0->start);
+            }
+        }
+
+        ProxySlot *s1 = &rt->slots[1];
+        if (s1->buf && !s1->xfer && !s1->fetch_err) {
+            uint64_t c_end = s1->start + s1->len;
+            if (rt->total_len == 0 || c_end < rt->total_len) {
+                uint64_t lead = s1->start;
+                bool has_w = false;
+                for (int k = 0; k < kProxyWorkers; k++) {
+                    const ProxyWorker *w = &p->workers[k];
+                    if (w->state == WS_SERVING && w->session_id == p->session_id && w->route_idx == i &&
+                        (w->send_buf.len - w->send_off) < 65536u) {
+                        if (w->cur_off >= s1->start && w->cur_off <= c_end) {
+                            if (!has_w || w->cur_off > lead) {
+                                lead = w->cur_off;
+                                has_w = true;
+                            }
+                        }
+                    }
+                }
+                if (has_w && (c_end - lead) < kRouteSideChunk)
+                    start_slot_fetch(p, rt, s1, lead);
             }
         }
     }

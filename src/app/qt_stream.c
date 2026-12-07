@@ -162,6 +162,7 @@ bool qt_stream_available(void) { return QT.ok; }
 #define QT_MOOV_INIT_BYTES (128u * 1024u)
 #define QT_MOOV_JUMP_BYTES (16u * 1024u)
 #define QT_RAM_CHUNK_BYTES (512u * 1024u)
+#define QT_VID_PREBUF_BYTES (512u * 1024u)
 #define QT_MAX_RAM_BYTES (48u * 1024u * 1024u)
 
 typedef enum { ST_IDLE = 0, ST_FETCH_AUDIO, ST_FETCH_VIDEO, ST_PLAYING, ST_ERROR } StreamState;
@@ -229,6 +230,7 @@ struct QtStream {
     bool auto_started;
     bool movie_finished;
     bool finished_reported;
+    unsigned long play_open_tick;
     unsigned long last_done_tick;
 };
 
@@ -602,10 +604,11 @@ static Rect compute_fitted_mc_rect(const QtStream *q, const Rect *container)
     if (avail_h < 48)
         avail_h = 48;
 
-    /* In fullscreen, use 1:1 native pixel size when it fits so QuickTime
-     * blits directly without expensive CPU CopyBits scaling. */
+    /* Use 1:1 native pixel size whenever the video fits inside the view
+     * (both windowed and fullscreen) so QuickTime blits directly without
+     * expensive CPU CopyBits scaling. */
     long fit_w, fit_h;
-    if (q->fs_win && vw <= avail_w && vh <= avail_h) {
+    if (vw <= avail_w && vh <= avail_h) {
         fit_w = vw;
         fit_h = vh;
     } else {
@@ -659,6 +662,20 @@ static void draw_fs_win(QtStream *q)
     SetPort(saved);
 }
 
+static bool video_prebuf_ready(const QtStream *q)
+{
+    if (!q || q->buffer_full_ram || !q->want_video || !q->proxy)
+        return true;
+    size_t have = local_proxy_cached_bytes(q->proxy, 0);
+    if (have >= QT_VID_PREBUF_BYTES)
+        return true;
+    if (q->video_expected > 0 && (uint64_t)have >= q->video_expected)
+        return true;
+    if ((TickCount() - q->play_open_tick) >= 360UL)
+        return true;
+    return false;
+}
+
 static bool attach_controller_to_window(QtStream *q, WindowPtr target, bool try_play)
 {
     if (!q || !q->movie || !target)
@@ -691,7 +708,7 @@ static bool attach_controller_to_window(QtStream *q, WindowPtr target, bool try_
     q->mc_visible = true;
     QT.MCSetControllerBoundsRect(q->mc, &q->mc_rect);
     QT.MCSetVisible(q->mc, true);
-    if (try_play && QT.MCDoAction) {
+    if (try_play && QT.MCDoAction && video_prebuf_ready(q)) {
         long ls = QT.GetMovieLoadState ? QT.GetMovieLoadState(q->movie) : kQtLoadStatePlayable;
         if (ls >= kQtLoadStatePlayable) {
             QT.MCDoAction(q->mc, kQtMcActionPlay, (void *)0x00010000L);
@@ -819,6 +836,7 @@ static bool open_final_movie(QtStream *q, const uint8_t *moov, size_t moov_len)
     q->movie = movie;
     q->state = ST_PLAYING;
     q->auto_started = false;
+    q->play_open_tick = TickCount();
 
     WindowPtr target = q->win;
     if (q->want_video && q->want_fullscreen) {
@@ -1038,6 +1056,7 @@ void qt_stream_stop(QtStream *q)
     q->auto_started = false;
     q->movie_finished = false;
     q->finished_reported = false;
+    q->play_open_tick = 0;
     q->stream_ua[0] = 0;
     q->status_msg[0] = 0;
     q->err_msg[0] = 0;
@@ -1158,7 +1177,7 @@ void qt_stream_idle(QtStream *q)
         SetPort((GrafPtr)aw);
         /* MCIdle already tasks the movie — do not also call MoviesTask(movie, 0). */
         QT.MCIdle(q->mc);
-        if (q->movie && !q->auto_started && QT.MCDoAction) {
+        if (q->movie && !q->auto_started && QT.MCDoAction && video_prebuf_ready(q)) {
             long ls = QT.GetMovieLoadState ? QT.GetMovieLoadState(q->movie) : kQtLoadStatePlayable;
             if (ls >= kQtLoadStatePlayable) {
                 QT.MCDoAction(q->mc, kQtMcActionPlay, (void *)0x00010000L);
@@ -1381,6 +1400,11 @@ bool qt_stream_is_busy(const QtStream *q)
 bool qt_stream_is_downloading(const QtStream *q)
 {
     return q && (q->state == ST_FETCH_AUDIO || q->state == ST_FETCH_VIDEO);
+}
+
+bool qt_stream_is_prebuffering(const QtStream *q)
+{
+    return q && q->state == ST_PLAYING && !q->auto_started && !q->buffer_full_ram && q->want_video;
 }
 
 bool qt_stream_is_playing(const QtStream *q) { return q && q->state == ST_PLAYING; }

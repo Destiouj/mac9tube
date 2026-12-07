@@ -209,6 +209,7 @@ struct AuNet {
     AuBrotliDict *brdict;
     int brdict_users;
     bool in_pump;
+    int io_rounds; /* per-call conn_io round budget (0 = default 8) */
     bool trace_headers;    /* au_net_set_trace_headers */
     uint32_t next_conn_id;
     AuDns *dns; /* name lookups, cached and shared (dns.h) */
@@ -830,7 +831,8 @@ static bool conn_io(Conn *c)
     if (!c->sock || c->state == C_DEAD)
         return false;
     bool tls_active = c->tls_engine && (c->state == C_TLS || c->state == C_READY);
-    for (int round = 0; round < 8; round++) {
+    int max_rounds = (net->io_rounds > 0) ? net->io_rounds : 8;
+    for (int round = 0; round < max_rounds; round++) {
         bool progress = false;
         if (tls_active) {
             /* plaintext out -> engine */
@@ -2763,11 +2765,14 @@ static bool step(AuHttpTransfer *t)
     }
 }
 
-bool au_net_pump(AuNet *net)
+bool au_net_pump_budget(AuNet *net, int max_steps, int max_io_rounds)
 {
     if (net->in_pump)
         return false;
     net->in_pump = true;
+    int prev_rounds = net->io_rounds;
+    net->io_rounds = max_io_rounds > 0 ? max_io_rounds : 8;
+    int steps = max_steps > 0 ? max_steps : 16;
     bool any = false;
     /* Idle connections: notice closes, expire. */
     uint32_t now = now_ms(net);
@@ -2785,7 +2790,7 @@ bool au_net_pump(AuNet *net)
         }
     }
     for (AuHttpTransfer *t = net->transfers; t; t = t->next) {
-        for (int k = 0; k < 16 && t->state != T_FINISHED; k++) {
+        for (int k = 0; k < steps && t->state != T_FINISHED; k++) {
             bool moved = step(t);
             trace_note(t); /* the request log's phase times */
             if (!moved)
@@ -2806,9 +2811,12 @@ bool au_net_pump(AuNet *net)
             pp = &t->next;
         }
     }
+    net->io_rounds = prev_rounds;
     net->in_pump = false;
     return any;
 }
+
+bool au_net_pump(AuNet *net) { return au_net_pump_budget(net, 16, 8); }
 
 void au_net_close_idle(AuNet *net)
 {

@@ -44,6 +44,7 @@ bool qt_stream_event(QtStream *q, const EventRecord *ev);
 
 bool qt_stream_is_busy(const QtStream *q);
 bool qt_stream_is_downloading(const QtStream *q);
+bool qt_stream_is_prebuffering(const QtStream *q);
 bool qt_stream_is_playing(const QtStream *q);
 bool qt_stream_consume_finished(QtStream *q);
 bool qt_stream_can_save(const QtStream *q);
