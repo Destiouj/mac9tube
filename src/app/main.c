@@ -13,7 +13,6 @@
 #include "platform/macos9/entropy.h"
 #include "platform/macos9/net_ot.h"
 
-#include "local_proxy.h"
 #include "prefs.h"
 #include "qt_stream.h"
 #include "updater.h"
@@ -76,7 +75,6 @@ typedef struct App {
     AuOtNet *ot;
     AuNet *net;
     AuRootStore *roots;
-    LocalProxy *proxy;
     YtClient *yt;
 
     /* Window & Controls */
@@ -889,7 +887,6 @@ static void init_network(void)
     else
         snprintf(g_app.banner_msg, sizeof g_app.banner_msg, "Root store warning: %s", rerr);
 
-    g_app.proxy = local_proxy_new(g_app.ot, g_app.net);
     g_app.yt = yt_client_new(g_app.net);
 }
 
@@ -919,7 +916,7 @@ int main(void)
     if (!init_window())
         return 1;
 
-    g_app.qt = qt_stream_new(g_app.win, g_app.net, g_app.proxy);
+    g_app.qt = qt_stream_new(g_app.win, g_app.net);
     g_app.want_video = g_app.prefs.default_video;
     updater_init(g_app.net, &g_app.running, g_app.prefs.check_updates, set_banner);
     if (!qt_stream_available())
@@ -935,10 +932,8 @@ int main(void)
 
     while (g_app.running) {
         bool playing = qt_stream_is_playing(g_app.qt);
-        bool urgent_net = qt_stream_is_downloading(g_app.qt) || yt_client_busy(g_app.yt) || updater_busy() ||
-                          local_proxy_needs_net(g_app.proxy);
-        bool hot = urgent_net || playing || local_proxy_busy(g_app.proxy) ||
-                   (g_app.net && au_net_active(g_app.net) > 0);
+        bool urgent_net = qt_stream_is_downloading(g_app.qt) || yt_client_busy(g_app.yt) || updater_busy();
+        bool hot = urgent_net || playing || (g_app.net && au_net_active(g_app.net) > 0);
         EventRecord ev;
         if (WaitNextEvent(everyEvent, &ev, (urgent_net || playing) ? 0L : (hot ? 1L : 8L), NULL)) {
             if (g_app.entropy)
@@ -986,12 +981,6 @@ int main(void)
             }
         }
 
-        /* Always drive local 127.0.0.1 loopback immediately from RAM cache.
-         * Pace background TLS 1.3 refills gently during video playback so
-         * mbedTLS decryption never starves QuickTime H.264 frame decoding. */
-        if (g_app.proxy)
-            local_proxy_idle(g_app.proxy);
-
         unsigned long now = TickCount();
         bool pump_net = !playing || urgent_net || (now - last_bg_net_tick) >= 3UL;
         if (pump_net) {
@@ -1018,7 +1007,6 @@ int main(void)
     updater_shutdown();
     qt_stream_free(g_app.qt);
     yt_client_free(g_app.yt);
-    local_proxy_free(g_app.proxy);
     if (g_app.net)
         au_net_free(g_app.net);
     if (g_app.roots)

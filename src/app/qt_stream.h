@@ -1,19 +1,20 @@
-/* Embedded & Fullscreen QuickTime 6 HTTPS streamer for Mac9Tube (Mac OS 9).
+/* Embedded & Fullscreen QuickTime 6 RAM streamer for Mac9Tube (Mac OS 9).
  *
- *   - Default Quiet Stream (buffer_full_ram=false): fetches only the MP4
- *     'moov' / DASH 'moof' headers, opens a single continuous QuickTime 6
- *     Reference Movie (NewMovieFromHandle + newMovieAsyncOK) pointing at the
- *     in-process 127.0.0.1 proxy (1 MB RAM read-ahead cache). Full timeline,
- *     continuous playback, zero HDD writes, zero full-video download.
- *   - Optional Full RAM mode (buffer_full_ram=true): pre-allocates one
- *     TempNewHandle, downloads the full track into RAM, plays directly via
- *     NewMovieFromDataRef('hndl') with zero loopback, and enables Save Movie. */
+ * 100% local, ZERO hard drive writes, ZERO 127.0.0.1 loopback proxy:
+ *   - Default Quiet Stream (buffer_full_ram=false): fetches only the tiny
+ *     MP4 'moov' / DASH 'sidx' index first, then streams ~10-15s segments
+ *     into Mac OS 9 Temporary Memory (TempNewHandle) and plays them directly
+ *     via QuickTime 6's native HandleDataHandler (NewMovieFromDataRef 'hndl').
+ *     Preloads the next segment in the background and frees old segments so
+ *     RAM stays ~2 MB even on long videos.
+ *   - Optional Full RAM mode (buffer_full_ram=true): pre-allocates one single
+ *     TempNewHandle, downloads the full track into RAM, plays via 'hndl',
+ *     and enables File > Save Movie... directly from RAM. */
 #ifndef MAC9TUBE_QT_STREAM_H
 #define MAC9TUBE_QT_STREAM_H
 
 #include <Multiverse.h>
 
-#include "local_proxy.h"
 #include "net/net.h"
 #include "yt_innertube.h"
 
@@ -26,7 +27,7 @@ void qt_stream_init(void);
 void qt_stream_quit(void);
 bool qt_stream_available(void);
 
-QtStream *qt_stream_new(WindowPtr win, AuNet *net, LocalProxy *proxy);
+QtStream *qt_stream_new(WindowPtr win, AuNet *net);
 void qt_stream_free(QtStream *q);
 
 bool qt_stream_play(QtStream *q, const YtMediaInfo *info, bool want_video, int target_res, bool fullscreen,
