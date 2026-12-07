@@ -1,4 +1,4 @@
-#include "app/qt_datah.h"
+#include "app/local_proxy.h"
 #include "app/updater.h"
 #include "app/yt_innertube.h"
 #include "core/core.h"
@@ -336,19 +336,27 @@ static void test_sidx_and_slice(void)
     au_buf_free(&mb);
 }
 
-static void test_virt_layout(void)
+static void test_local_proxy_parse(void)
 {
-    M9VirtLayout l;
-    m9_virt_layout_init(&l, 1000, 2500, 300);
-    CHECK(l.moov_off == 28 + 1000 + 2500);
-    CHECK(l.total_size == 28 + 1000 + 2500 + 300);
+    const char *req1 = "GET /7/v.mp4 HTTP/1.1\r\nHost: 127.0.0.1:19090\r\nRange: bytes=1024-65535\r\n\r\n";
+    ProxyHttpReq pr;
+    CHECK(local_proxy_parse_req(req1, strlen(req1), &pr));
+    CHECK(pr.ok && !pr.is_head && pr.session_id == 7 && pr.route_idx == 0);
+    CHECK(pr.has_range && pr.range_start == 1024 && pr.range_end == 65535);
 
-    uint64_t rel = 0, av = 0;
-    CHECK(m9_virt_layout_locate(&l, 0, &rel, &av) == M9_REG_HDR && rel == 0 && av == 28);
-    CHECK(m9_virt_layout_locate(&l, 28, &rel, &av) == M9_REG_TRK0 && rel == 0 && av == 1000);
-    CHECK(m9_virt_layout_locate(&l, 1028, &rel, &av) == M9_REG_TRK1 && rel == 0 && av == 2500);
-    CHECK(m9_virt_layout_locate(&l, 3528, &rel, &av) == M9_REG_MOOV && rel == 0 && av == 300);
-    CHECK(m9_virt_layout_locate(&l, 3828, &rel, &av) == M9_REG_EOF && av == 0);
+    const char *req2 = "HEAD /12/a.m4a HTTP/1.1\r\nRange: bytes=4096-\r\n\r\n";
+    CHECK(local_proxy_parse_req(req2, strlen(req2), &pr));
+    CHECK(pr.ok && pr.is_head && pr.session_id == 12 && pr.route_idx == 1);
+    CHECK(pr.has_range && pr.range_start == 4096 && pr.range_end == UINT64_MAX);
+
+    CHECK(local_proxy_parse_content_range("bytes 0-131071/11819388") == 11819388);
+    CHECK(local_proxy_parse_content_range("bytes 0-100/*") == 0);
+
+    char hdr[384];
+    size_t n = local_proxy_format_resp(hdr, sizeof hdr, true, "video/mp4", 0, 1023, 4096, true);
+    CHECK(n > 0 && strstr(hdr, "206 Partial Content") != NULL);
+    CHECK(strstr(hdr, "Content-Range: bytes 0-1023/4096") != NULL);
+    CHECK(strstr(hdr, "Content-Length: 1024") != NULL);
 }
 
 int main(void)
@@ -359,7 +367,7 @@ int main(void)
     test_playlist_extract_and_parse();
     test_updater_parse();
     test_sidx_and_slice();
-    test_virt_layout();
+    test_local_proxy_parse();
     printf("test_mac9tube: all checks passed\n");
     return 0;
 }

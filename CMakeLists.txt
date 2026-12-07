@@ -63,9 +63,9 @@ if(AURA_MACOS9)
     add_application(Mac9Tube
         src/app/main.c
         src/app/prefs.c
+        src/app/local_proxy_parse.c
+        src/app/local_proxy.c
         src/app/yt_innertube.c
-        src/app/qt_datah_layout.c
-        src/app/qt_datah.c
         src/app/qt_stream.c
         src/app/updater_parse.c
         src/app/updater_mac.c
@@ -84,7 +84,7 @@ if(AURA_MACOS9)
     target_link_libraries(Mac9Tube aura_engine AppearanceLib OpenTransportLib OpenTptInternetLib m)
 else()
     add_executable(test_mac9tube tests/test_mac9tube.c src/app/yt_innertube.c src/app/updater_parse.c
-                                 src/app/qt_datah_layout.c)
+                                 src/app/local_proxy_parse.c)
     target_include_directories(test_mac9tube PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(test_mac9tube aura_engine m)
 endif()

@@ -1,14 +1,11 @@
-/* QuickTime 6 native 'm9tb' DataHandler streamer & 'hndl' full-RAM player.
- * Single continuous movie, full-length QuickTime scrub bar, instant seek,
- * zero 127.0.0.1 loopback, zero portal, zero HDD writes. */
+/* QuickTime 6 continuous Reference Movie streamer + native 'hndl' RAM player.
+ * Zero hard drive writes in both modes. */
 #include "qt_stream.h"
 
 #include "core/core.h"
 #include "media/mp4ref.h"
-#include "qt_datah.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 /* ---- QuickTimeLib dynamic bindings (PowerPC CFM) ---- */
@@ -20,7 +17,9 @@ typedef SInt32 QtCompResult;
 enum {
     kPlainDBoxProc = 2,
     kQtNewMovieActive = 1 << 0,
+    kQtNewMovieAsyncOK = 1 << 8,
     kQtMovieInDataForkResID = -1,
+    kQtLoadStatePlayable = 10000L,
     kQtHandleDataHandlerSubType = 0x686E646CUL, /* 'hndl' */
     kQtMcTopLeftMovie = 1 << 0,
     kQtMcScaleMovieToFit = 1 << 1,
@@ -29,12 +28,16 @@ enum {
 
 typedef pascal OSErr (*QtEnterMoviesProc)(void);
 typedef pascal void (*QtExitMoviesProc)(void);
+typedef pascal OSErr (*QtNewMovieFromHandleProc)(QtMovie *theMovie, Handle h, short newMovieFlags,
+                                                 Boolean *dataRefWasChanged);
 typedef pascal OSErr (*QtNewMovieFromDataRefProc)(QtMovie *theMovie, short flags, short *id, Handle dataRef,
                                                   OSType dataRefType);
+typedef pascal long (*QtGetMovieLoadStateProc)(QtMovie theMovie);
 typedef pascal void (*QtDisposeMovieProc)(QtMovie theMovie);
 typedef pascal void (*QtSetMovieGWorldProc)(QtMovie theMovie, CGrafPtr port, GDHandle gdh);
 typedef pascal void (*QtStopMovieProc)(QtMovie theMovie);
 typedef pascal Boolean (*QtIsMovieDoneProc)(QtMovie theMovie);
+typedef pascal void (*QtMoviesTaskProc)(QtMovie theMovie, long maxMilliSecsToUse);
 typedef pascal QtMC (*QtNewMovieControllerProc)(QtMovie theMovie, const Rect *movieRect, long someFlags);
 typedef pascal void (*QtDisposeMovieControllerProc)(QtMC mc);
 typedef pascal QtCompResult (*QtMCIsPlayerEventProc)(QtMC mc, const EventRecord *e);
@@ -48,15 +51,17 @@ typedef pascal QtCompResult (*QtMCDoActionProc)(QtMC mc, short action, void *par
 static struct {
     bool tried;
     bool ok;
-    bool dh_ok;
     long version;
     QtEnterMoviesProc EnterMovies;
     QtExitMoviesProc ExitMovies;
+    QtNewMovieFromHandleProc NewMovieFromHandle;
     QtNewMovieFromDataRefProc NewMovieFromDataRef;
+    QtGetMovieLoadStateProc GetMovieLoadState;
     QtDisposeMovieProc DisposeMovie;
     QtSetMovieGWorldProc SetMovieGWorld;
     QtStopMovieProc StopMovie;
     QtIsMovieDoneProc IsMovieDone;
+    QtMoviesTaskProc MoviesTask;
     QtNewMovieControllerProc NewMovieController;
     QtDisposeMovieControllerProc DisposeMovieController;
     QtMCIsPlayerEventProc MCIsPlayerEvent;
@@ -111,11 +116,14 @@ void qt_stream_init(void)
 
     QT.EnterMovies = (QtEnterMoviesProc)find_sym(conn, (const unsigned char *)"\pEnterMovies");
     QT.ExitMovies = (QtExitMoviesProc)find_sym(conn, (const unsigned char *)"\pExitMovies");
+    QT.NewMovieFromHandle = (QtNewMovieFromHandleProc)find_sym(conn, (const unsigned char *)"\pNewMovieFromHandle");
     QT.NewMovieFromDataRef = (QtNewMovieFromDataRefProc)find_sym(conn, (const unsigned char *)"\pNewMovieFromDataRef");
+    QT.GetMovieLoadState = (QtGetMovieLoadStateProc)find_sym(conn, (const unsigned char *)"\pGetMovieLoadState");
     QT.DisposeMovie = (QtDisposeMovieProc)find_sym(conn, (const unsigned char *)"\pDisposeMovie");
     QT.SetMovieGWorld = (QtSetMovieGWorldProc)find_sym(conn, (const unsigned char *)"\pSetMovieGWorld");
     QT.StopMovie = (QtStopMovieProc)find_sym(conn, (const unsigned char *)"\pStopMovie");
     QT.IsMovieDone = (QtIsMovieDoneProc)find_sym(conn, (const unsigned char *)"\pIsMovieDone");
+    QT.MoviesTask = (QtMoviesTaskProc)find_sym(conn, (const unsigned char *)"\pMoviesTask");
     QT.NewMovieController = (QtNewMovieControllerProc)find_sym(conn, (const unsigned char *)"\pNewMovieController");
     QT.DisposeMovieController =
         (QtDisposeMovieControllerProc)find_sym(conn, (const unsigned char *)"\pDisposeMovieController");
@@ -128,22 +136,19 @@ void qt_stream_init(void)
     QT.MCSetVisible = (QtMCSetVisibleProc)find_sym(conn, (const unsigned char *)"\pMCSetVisible");
     QT.MCDoAction = (QtMCDoActionProc)find_sym(conn, (const unsigned char *)"\pMCDoAction");
 
-    if (!QT.EnterMovies || !QT.ExitMovies || !QT.NewMovieFromDataRef || !QT.DisposeMovie || !QT.SetMovieGWorld ||
-        !QT.NewMovieController || !QT.DisposeMovieController || !QT.MCIsPlayerEvent || !QT.MCIdle || !QT.MCDraw ||
-        !QT.MCSetControllerBoundsRect || !QT.MCSetVisible)
+    if (!QT.EnterMovies || !QT.ExitMovies || !QT.NewMovieFromHandle || !QT.NewMovieFromDataRef || !QT.DisposeMovie ||
+        !QT.SetMovieGWorld || !QT.NewMovieController || !QT.DisposeMovieController || !QT.MCIsPlayerEvent ||
+        !QT.MCIdle || !QT.MCDraw || !QT.MCSetControllerBoundsRect || !QT.MCSetVisible)
         return;
 
     if (QT.EnterMovies() != noErr)
         return;
 
-    QT.dh_ok = m9dh_register();
     QT.ok = true;
 }
 
 void qt_stream_quit(void)
 {
-    m9dh_unregister();
-    QT.dh_ok = false;
     if (QT.ok && QT.ExitMovies) {
         QT.ExitMovies();
         QT.ok = false;
@@ -155,7 +160,7 @@ bool qt_stream_available(void) { return QT.ok; }
 /* ---- Player state ---- */
 
 #define QT_MOOV_INIT_BYTES (128u * 1024u)
-#define QT_MOOV_JUMP_BYTES (4u * 1024u)
+#define QT_MOOV_JUMP_BYTES (16u * 1024u)
 #define QT_RAM_CHUNK_BYTES (512u * 1024u)
 #define QT_MAX_RAM_BYTES (48u * 1024u * 1024u)
 
@@ -165,7 +170,7 @@ struct QtStream {
     WindowPtr win;
     WindowPtr fs_win;
     AuNet *net;
-    AuOtNet *ot;
+    LocalProxy *proxy;
     StreamState state;
     Rect rect;
     Rect mc_rect;
@@ -183,7 +188,7 @@ struct QtStream {
     char video_label[24];
     char stream_ua[128];
 
-    /* Active HTTP transfer (moov scan or full RAM fetch) */
+    /* Active HTTP transfer */
     AuHttpTransfer *xfer;
     bool expect_range;
     bool no_range;
@@ -193,20 +198,17 @@ struct QtStream {
     uint64_t status_kb;
     int range_jumps;
 
-    /* Full RAM .mov handle (buffer_full_ram == true) */
+    /* Pre-allocated RAM .mov handle (used ONLY when buffer_full_ram == true) */
     Handle ram_hdl;
     uint64_t ram_cap;
     uint64_t ram_mdat_written;
     uint64_t ram_audio_bytes;
     uint64_t ram_mov_len;
+    Handle ram_dref_hdl;
 
-    /* Streaming DataHandler source (buffer_full_ram == false) */
-    M9DhSource *dh_src;
-    Handle dref_hdl;
-
-    /* Track 1 (audio) saved rewritten moov when muxing 2-track video+audio */
-    uint8_t *audio_self_moov;
-    size_t audio_self_moov_len;
+    /* Track 1 (audio) saved moov when muxing 2-track video+audio */
+    uint8_t *audio_saved_moov;
+    size_t audio_saved_moov_len;
 
     /* MP4/DASH box scanner */
     AuMp4MoovScan scan;
@@ -224,6 +226,7 @@ struct QtStream {
     QtMovie movie;
     QtMC mc;
     bool mc_visible;
+    bool auto_started;
     bool movie_finished;
     bool finished_reported;
     unsigned long last_done_tick;
@@ -248,16 +251,6 @@ static void set_status(QtStream *q, const char *msg)
     inval_rect(q);
 }
 
-static uint64_t parse_content_range_total(const char *cr)
-{
-    if (!cr)
-        return 0;
-    const char *sl = strchr(cr, '/');
-    if (!sl || sl[1] < '0' || sl[1] > '9')
-        return 0;
-    return (uint64_t)strtoull(sl + 1, NULL, 10);
-}
-
 static Handle alloc_ram_handle(size_t bytes)
 {
     OSErr err = noErr;
@@ -267,15 +260,11 @@ static Handle alloc_ram_handle(size_t bytes)
     return NewHandle((Size)bytes);
 }
 
-static void free_ram_and_dh(QtStream *q)
+static void free_ram_mov(QtStream *q)
 {
-    if (q->dref_hdl) {
-        DisposeHandle(q->dref_hdl);
-        q->dref_hdl = NULL;
-    }
-    if (q->dh_src) {
-        m9dh_source_free(q->dh_src);
-        q->dh_src = NULL;
+    if (q->ram_dref_hdl) {
+        DisposeHandle(q->ram_dref_hdl);
+        q->ram_dref_hdl = NULL;
     }
     if (q->ram_hdl) {
         DisposeHandle(q->ram_hdl);
@@ -289,7 +278,7 @@ static void free_ram_and_dh(QtStream *q)
 
 static bool init_ram_mov(QtStream *q, uint64_t expected_bytes)
 {
-    free_ram_and_dh(q);
+    free_ram_mov(q);
     uint64_t slack = 256u * 1024u;
     uint64_t cap = AU_MP4_SELF_MOV_HDR_LEN + expected_bytes + slack;
     if (expected_bytes == 0)
@@ -352,8 +341,19 @@ static void close_fs_win(QtStream *q)
     }
 }
 
-static void dispose_movie_objects(QtStream *q)
+static void set_error(QtStream *q, const char *msg)
 {
+    if (q->xfer) {
+        au_http_cancel(q->xfer);
+        q->xfer = NULL;
+    }
+    if (q->proxy)
+        local_proxy_clear(q->proxy);
+    au_mp4_scan_free(&q->scan);
+    au_free(q->audio_saved_moov);
+    q->audio_saved_moov = NULL;
+    q->audio_saved_moov_len = 0;
+
     WindowPtr aw = active_qt_win(q);
     if (q->mc || q->movie) {
         GrafPtr saved;
@@ -372,22 +372,8 @@ static void dispose_movie_objects(QtStream *q)
         }
         SetPort(saved);
     }
-}
-
-static void set_error(QtStream *q, const char *msg)
-{
-    if (q->xfer) {
-        au_http_cancel(q->xfer);
-        q->xfer = NULL;
-    }
-    au_mp4_scan_free(&q->scan);
-    au_free(q->audio_self_moov);
-    q->audio_self_moov = NULL;
-    q->audio_self_moov_len = 0;
-
-    dispose_movie_objects(q);
     close_fs_win(q);
-    free_ram_and_dh(q);
+    free_ram_mov(q);
     q->pending_range_jump = false;
     q->pending_next_chunk = false;
     q->pending_track_done = false;
@@ -396,8 +382,6 @@ static void set_error(QtStream *q, const char *msg)
     snprintf(q->status_msg, sizeof q->status_msg, "%s", msg ? msg : "Playback error.");
     inval_rect(q);
 }
-
-/* ---- HTTP index / RAM fetch ---- */
 
 static void start_track_request(QtStream *q, uint64_t offset, uint64_t max_bytes);
 
@@ -422,7 +406,7 @@ static void cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *r)
     }
 
     const char *cr = r->headers ? au_headers_get(r->headers, "content-range") : NULL;
-    uint64_t tot = parse_content_range_total(cr);
+    uint64_t tot = local_proxy_parse_content_range(cr);
     if (tot > 0) {
         q->track_total = tot;
         q->scan.total_size = tot;
@@ -618,7 +602,8 @@ static Rect compute_fitted_mc_rect(const QtStream *q, const Rect *container)
     if (avail_h < 48)
         avail_h = 48;
 
-    /* 1:1 native pixel blitting in fullscreen when video fits (zero CPU scaling). */
+    /* In fullscreen, use 1:1 native pixel size when it fits so QuickTime
+     * blits directly without expensive CPU CopyBits scaling. */
     long fit_w, fit_h;
     if (q->fs_win && vw <= avail_w && vh <= avail_h) {
         fit_w = vw;
@@ -674,7 +659,7 @@ static void draw_fs_win(QtStream *q)
     SetPort(saved);
 }
 
-static bool attach_controller_to_window(QtStream *q, WindowPtr target, bool auto_play)
+static bool attach_controller_to_window(QtStream *q, WindowPtr target, bool try_play)
 {
     if (!q || !q->movie || !target)
         return false;
@@ -706,8 +691,13 @@ static bool attach_controller_to_window(QtStream *q, WindowPtr target, bool auto
     q->mc_visible = true;
     QT.MCSetControllerBoundsRect(q->mc, &q->mc_rect);
     QT.MCSetVisible(q->mc, true);
-    if (auto_play && QT.MCDoAction)
-        QT.MCDoAction(q->mc, kQtMcActionPlay, (void *)0x00010000L);
+    if (try_play && QT.MCDoAction) {
+        long ls = QT.GetMovieLoadState ? QT.GetMovieLoadState(q->movie) : kQtLoadStatePlayable;
+        if (ls >= kQtLoadStatePlayable) {
+            QT.MCDoAction(q->mc, kQtMcActionPlay, (void *)0x00010000L);
+            q->auto_started = true;
+        }
+    }
     if (target == q->fs_win)
         draw_fs_win(q);
     else
@@ -754,7 +744,7 @@ void qt_stream_set_fullscreen(QtStream *q, bool on)
 
 bool qt_stream_is_fullscreen(const QtStream *q) { return q && q->fs_win != NULL; }
 
-/* ---- Movie open ('m9tb' live stream OR 'hndl' full RAM) ---- */
+/* ---- Movie open (RAM 'hndl' OR Async Reference Movie over 127.0.0.1) ---- */
 
 static bool open_final_movie(QtStream *q, const uint8_t *moov, size_t moov_len)
 {
@@ -791,7 +781,7 @@ static bool open_final_movie(QtStream *q, const uint8_t *moov, size_t moov_len)
         HLock(dref);
         *(Handle *)(*dref) = q->ram_hdl;
         HUnlock(dref);
-        q->dref_hdl = dref;
+        q->ram_dref_hdl = dref;
 
         short res_id = kQtMovieInDataForkResID;
         err = QT.NewMovieFromDataRef(&movie, (short)kQtNewMovieActive, &res_id, dref, kQtHandleDataHandlerSubType);
@@ -803,31 +793,20 @@ static bool open_final_movie(QtStream *q, const uint8_t *moov, size_t moov_len)
                 movie = NULL;
         }
     } else {
-        const char *trk0_url = (q->want_video && !q->two_track) ? q->video_url : q->audio_url;
-        uint64_t trk0_len = (q->want_video && !q->two_track) ? q->video_expected : q->audio_expected;
-        const char *trk1_url = q->two_track ? q->video_url : NULL;
-        uint64_t trk1_len = q->two_track ? q->video_expected : 0;
-
-        q->dh_src = m9dh_source_new(q->net, q->ot, moov, moov_len, q->stream_ua, trk0_url, trk0_len, trk1_url, trk1_len);
-        if (!q->dh_src) {
-            set_error(q, "Could not start stream source.");
-            return false;
-        }
-        q->dref_hdl = m9dh_make_dataref(q->dh_src);
-        if (!q->dref_hdl) {
+        Handle h = alloc_ram_handle(moov_len);
+        if (!h) {
             set_error(q, "Out of memory.");
             return false;
         }
-
-        short res_id = kQtMovieInDataForkResID;
-        err = QT.NewMovieFromDataRef(&movie, (short)kQtNewMovieActive, &res_id, q->dref_hdl, kM9DataHandlerSubType);
-        if (err != noErr || !movie) {
+        HLock(h);
+        memcpy(*h, moov, moov_len);
+        HUnlock(h);
+        Boolean changed = false;
+        short flags = (short)(kQtNewMovieActive | kQtNewMovieAsyncOK);
+        err = QT.NewMovieFromHandle(&movie, h, flags, &changed);
+        DisposeHandle(h);
+        if (err != noErr)
             movie = NULL;
-            res_id = 0;
-            err = QT.NewMovieFromDataRef(&movie, (short)kQtNewMovieActive, &res_id, q->dref_hdl, kM9DataHandlerSubType);
-            if (err != noErr)
-                movie = NULL;
-        }
     }
 
     if (!movie) {
@@ -839,6 +818,7 @@ static bool open_final_movie(QtStream *q, const uint8_t *moov, size_t moov_len)
 
     q->movie = movie;
     q->state = ST_PLAYING;
+    q->auto_started = false;
 
     WindowPtr target = q->win;
     if (q->want_video && q->want_fullscreen) {
@@ -886,18 +866,33 @@ static void finish_current_track(QtStream *q)
         return;
     }
 
+    char route_url[96] = {0};
+    int route_idx = (q->state == ST_FETCH_VIDEO) ? 0 : 1;
+    if (!q->buffer_full_ram) {
+        if (!local_proxy_route_url(q->proxy, route_idx, route_url, sizeof route_url)) {
+            set_error(q, "Local stream proxy unavailable.");
+            return;
+        }
+        const char *url = (route_idx == 0) ? q->video_url : q->audio_url;
+        local_proxy_set_stream(q->proxy, route_idx, url, q->stream_ua, route_idx == 0 ? "video/mp4" : "audio/mp4",
+                               q->track_total);
+    }
+
     if (q->state == ST_FETCH_AUDIO && q->two_track) {
         size_t a_len = 0;
-        uint8_t *a_moov = au_mp4_build_self_mov((const uint8_t *)q->scan.moov.data, q->scan.moov.len,
-                                                AU_MP4_SELF_MOV_HDR_LEN, &a_len, NULL);
+        uint8_t *a_moov = q->buffer_full_ram
+                              ? au_mp4_build_self_mov((const uint8_t *)q->scan.moov.data, q->scan.moov.len,
+                                                      AU_MP4_SELF_MOV_HDR_LEN, &a_len, NULL)
+                              : au_mp4_build_ref_mov((const uint8_t *)q->scan.moov.data, q->scan.moov.len, route_url,
+                                                     &a_len, NULL);
         au_mp4_scan_free(&q->scan);
         if (!a_moov || a_len < 16) {
             au_free(a_moov);
             set_error(q, "Could not build audio index.");
             return;
         }
-        q->audio_self_moov = a_moov;
-        q->audio_self_moov_len = a_len;
+        q->audio_saved_moov = a_moov;
+        q->audio_saved_moov_len = a_len;
         if (q->buffer_full_ram)
             q->ram_audio_bytes = q->ram_mdat_written;
 
@@ -911,22 +906,24 @@ static void finish_current_track(QtStream *q)
         au_mp4_scan_init(&q->scan, 0);
         q->scan.sequential_mode = q->buffer_full_ram;
         q->scan.total_size = q->track_total;
-        set_status(q, q->buffer_full_ram ? "Loading video to RAM..." : "Indexing video...");
+        set_status(q, q->buffer_full_ram ? "Loading video to RAM..." : "Indexing video stream...");
         start_track_request(q, 0, q->buffer_full_ram ? QT_RAM_CHUNK_BYTES : QT_MOOV_INIT_BYTES);
         return;
     }
 
-    uint64_t trk0_bytes = q->buffer_full_ram ? q->ram_audio_bytes : q->audio_expected;
-    uint64_t base_off = AU_MP4_SELF_MOV_HDR_LEN + (q->two_track ? trk0_bytes : 0);
-
     AuMp4RefInfo rinfo;
     memset(&rinfo, 0, sizeof rinfo);
-    size_t self_len = 0;
-    uint8_t *self_moov =
-        au_mp4_build_self_mov((const uint8_t *)q->scan.moov.data, q->scan.moov.len, base_off, &self_len, &rinfo);
+    size_t m_len = 0;
+    uint8_t *moov = NULL;
+    if (q->buffer_full_ram) {
+        uint64_t base_off = AU_MP4_SELF_MOV_HDR_LEN + (q->two_track ? q->ram_audio_bytes : 0);
+        moov = au_mp4_build_self_mov((const uint8_t *)q->scan.moov.data, q->scan.moov.len, base_off, &m_len, &rinfo);
+    } else {
+        moov = au_mp4_build_ref_mov((const uint8_t *)q->scan.moov.data, q->scan.moov.len, route_url, &m_len, &rinfo);
+    }
     au_mp4_scan_free(&q->scan);
-    if (!self_moov || self_len < 16) {
-        au_free(self_moov);
+    if (!moov || m_len < 16) {
+        au_free(moov);
         set_error(q, "Could not build QuickTime index.");
         return;
     }
@@ -935,16 +932,16 @@ static void finish_current_track(QtStream *q)
         q->vid_height = rinfo.height;
     }
 
-    uint8_t *final_moov = self_moov;
-    size_t final_len = self_len;
-    if (q->state == ST_FETCH_VIDEO && q->two_track && q->audio_self_moov) {
+    uint8_t *final_moov = moov;
+    size_t final_len = m_len;
+    if (q->state == ST_FETCH_VIDEO && q->two_track && q->audio_saved_moov) {
         size_t merged_len = 0;
         uint8_t *merged =
-            au_mp4_merge_two_moovs(self_moov, self_len, q->audio_self_moov, q->audio_self_moov_len, &merged_len);
-        au_free(self_moov);
-        au_free(q->audio_self_moov);
-        q->audio_self_moov = NULL;
-        q->audio_self_moov_len = 0;
+            au_mp4_merge_two_moovs(moov, m_len, q->audio_saved_moov, q->audio_saved_moov_len, &merged_len);
+        au_free(moov);
+        au_free(q->audio_saved_moov);
+        q->audio_saved_moov = NULL;
+        q->audio_saved_moov_len = 0;
         if (!merged || merged_len < 16) {
             au_free(merged);
             set_error(q, "Could not combine video and audio.");
@@ -970,12 +967,12 @@ static void finish_current_track(QtStream *q)
 
 /* ---- Public API ---- */
 
-QtStream *qt_stream_new(WindowPtr win, AuNet *net, AuOtNet *ot)
+QtStream *qt_stream_new(WindowPtr win, AuNet *net, LocalProxy *proxy)
 {
     QtStream *q = au_calloc(sizeof *q);
     q->win = win;
     q->net = net;
-    q->ot = ot;
+    q->proxy = proxy;
     return q;
 }
 
@@ -987,18 +984,37 @@ void qt_stream_stop(QtStream *q)
         au_http_cancel(q->xfer);
         q->xfer = NULL;
     }
+    if (q->proxy)
+        local_proxy_clear(q->proxy);
     au_mp4_scan_free(&q->scan);
     au_free(q->audio_url);
     q->audio_url = NULL;
     au_free(q->video_url);
     q->video_url = NULL;
-    au_free(q->audio_self_moov);
-    q->audio_self_moov = NULL;
-    q->audio_self_moov_len = 0;
+    au_free(q->audio_saved_moov);
+    q->audio_saved_moov = NULL;
+    q->audio_saved_moov_len = 0;
 
-    dispose_movie_objects(q);
+    WindowPtr aw = active_qt_win(q);
+    if (q->mc || q->movie) {
+        GrafPtr saved;
+        GetPort(&saved);
+        if (aw)
+            SetPort((GrafPtr)aw);
+        if (q->movie && QT.StopMovie)
+            QT.StopMovie(q->movie);
+        if (q->mc) {
+            QT.DisposeMovieController(q->mc);
+            q->mc = NULL;
+        }
+        if (q->movie) {
+            QT.DisposeMovie(q->movie);
+            q->movie = NULL;
+        }
+        SetPort(saved);
+    }
     close_fs_win(q);
-    free_ram_and_dh(q);
+    free_ram_mov(q);
 
     q->state = ST_IDLE;
     q->want_video = false;
@@ -1019,6 +1035,7 @@ void qt_stream_stop(QtStream *q)
     q->pending_track_done = false;
     q->pending_fail = false;
     q->mc_visible = false;
+    q->auto_started = false;
     q->movie_finished = false;
     q->finished_reported = false;
     q->stream_ua[0] = 0;
@@ -1047,9 +1064,9 @@ bool qt_stream_play(QtStream *q, const YtMediaInfo *info, bool want_video, int t
         set_error(q, "QuickTime 6 not found.");
         return false;
     }
-    if (!buffer_full_ram && !QT.dh_ok) {
-        /* Fallback cleanly to RAM mode if Component Manager registration failed */
-        buffer_full_ram = true;
+    if (!buffer_full_ram && !local_proxy_ready(q->proxy)) {
+        set_error(q, "Local stream proxy not ready.");
+        return false;
     }
 
     const YtVideoFmt *vf = want_video ? yt_media_pick_video(info, target_res) : NULL;
@@ -1072,6 +1089,8 @@ bool qt_stream_play(QtStream *q, const YtMediaInfo *info, bool want_video, int t
             set_error(q, "Not enough RAM.");
             return false;
         }
+    } else {
+        local_proxy_begin_session(q->proxy);
     }
 
     q->want_video = use_video;
@@ -1132,17 +1151,23 @@ void qt_stream_idle(QtStream *q)
     if (!q || q->state == ST_IDLE)
         return;
 
-    if (q->dh_src)
-        m9dh_idle(q->dh_src);
-
     if (q->state == ST_PLAYING && q->mc) {
         WindowPtr aw = active_qt_win(q);
         GrafPtr saved;
         GetPort(&saved);
         SetPort((GrafPtr)aw);
+        /* MCIdle already tasks the movie — do not also call MoviesTask(movie, 0). */
         QT.MCIdle(q->mc);
+        if (q->movie && !q->auto_started && QT.MCDoAction) {
+            long ls = QT.GetMovieLoadState ? QT.GetMovieLoadState(q->movie) : kQtLoadStatePlayable;
+            if (ls >= kQtLoadStatePlayable) {
+                QT.MCDoAction(q->mc, kQtMcActionPlay, (void *)0x00010000L);
+                q->auto_started = true;
+            }
+        }
         unsigned long now = TickCount();
-        if (q->movie && QT.IsMovieDone && !q->finished_reported && (now - q->last_done_tick) >= 15UL) {
+        if (q->movie && q->auto_started && QT.IsMovieDone && !q->finished_reported &&
+            (now - q->last_done_tick) >= 15UL) {
             q->last_done_tick = now;
             if (QT.IsMovieDone(q->movie))
                 q->movie_finished = true;
@@ -1356,11 +1381,6 @@ bool qt_stream_is_busy(const QtStream *q)
 bool qt_stream_is_downloading(const QtStream *q)
 {
     return q && (q->state == ST_FETCH_AUDIO || q->state == ST_FETCH_VIDEO);
-}
-
-bool qt_stream_needs_net(const QtStream *q)
-{
-    return q && (qt_stream_is_downloading(q) || m9dh_needs_net(q->dh_src));
 }
 
 bool qt_stream_is_playing(const QtStream *q) { return q && q->state == ST_PLAYING; }
