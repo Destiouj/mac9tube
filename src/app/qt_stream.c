@@ -301,12 +301,17 @@ struct QtStream {
     DashSegGroup *dash_groups;
     int dash_group_count;
 
-    /* Segment counters */
+    /* Segment counters & full-length timeline */
     int total_segs;
     int cur_seg_idx;
     int fetch_seg_idx; /* segment currently being downloaded into dl_hdl (-1 if idle) */
     bool fetch_second_phase; /* true = fetching video part of a 2-track segment/full */
     bool probe_video_phase;  /* true = probing video sidx after audio sidx */
+    uint64_t total_dur_ms;
+    uint64_t *seg_start_ms;
+    uint64_t seg_play_start_tick;
+    Rect seek_rect;
+    unsigned long last_seek_draw_tick;
 
     /* Active HTTP transfer */
     AuHttpTransfer *xfer;
@@ -493,6 +498,9 @@ static void clear_stream_plans(QtStream *q)
     au_free(q->dash_groups);
     q->dash_groups = NULL;
     q->dash_group_count = 0;
+    au_free(q->seg_start_ms);
+    q->seg_start_ms = NULL;
+    q->total_dur_ms = 0;
     au_buf_free(&q->probe_buf);
     au_buf_init(&q->probe_buf);
 }
@@ -789,11 +797,12 @@ static void start_http_range(QtStream *q, const char *url, uint64_t offset, uint
 static Rect compute_fitted_mc_rect(const QtStream *q, const Rect *container)
 {
     Rect out = *container;
+    short seek_h = (q->mode != PM_FULL_RAM && q->total_dur_ms > 0) ? 18 : 0;
     if (!q->want_video) {
-        short h = (short)(container->bottom - container->top);
+        short h = (short)(container->bottom - container->top - seek_h);
         short bar_h = 24;
         if (h > bar_h + 4) {
-            short top = (short)(container->bottom - bar_h - 6);
+            short top = (short)(container->bottom - seek_h - bar_h - 6);
             out.left = (short)(container->left + 8);
             out.right = (short)(container->right - 8);
             out.top = top;
@@ -807,7 +816,7 @@ static Rect compute_fitted_mc_rect(const QtStream *q, const Rect *container)
     short ctrl_h = 16;
     short pad = q->fs_win ? 8 : 2;
     short avail_w = (short)((container->right - container->left) - pad * 2);
-    short avail_h = (short)((container->bottom - container->top) - pad * 2 - ctrl_h);
+    short avail_h = (short)((container->bottom - container->top) - pad * 2 - ctrl_h - seek_h);
     if (avail_w < 64)
         avail_w = 64;
     if (avail_h < 48)
@@ -834,12 +843,110 @@ static Rect compute_fitted_mc_rect(const QtStream *q, const Rect *container)
 
     short total_h = (short)(fit_h + ctrl_h);
     short cx = (short)((container->left + container->right - fit_w) / 2);
-    short cy = (short)((container->top + container->bottom - total_h) / 2);
+    short cy = (short)((container->top + (container->bottom - seek_h) - total_h) / 2);
     out.left = cx;
     out.top = cy;
     out.right = (short)(cx + fit_w);
     out.bottom = (short)(cy + total_h);
     return out;
+}
+
+static void fmt_ms(uint64_t ms, char *out, size_t cap)
+{
+    unsigned long s = (unsigned long)(ms / 1000u);
+    unsigned long m = s / 60u;
+    unsigned long sec = s % 60u;
+    if (m >= 60u) {
+        unsigned long h = m / 60u;
+        m %= 60u;
+        snprintf(out, cap, "%lu:%02lu:%02lu", h, m, sec);
+    } else {
+        snprintf(out, cap, "%lu:%02lu", m, sec);
+    }
+}
+
+static uint64_t current_pos_ms(const QtStream *q)
+{
+    if (!q || !q->seg_start_ms || q->cur_seg_idx < 0 || q->cur_seg_idx >= q->total_segs)
+        return 0;
+    uint64_t base = q->seg_start_ms[q->cur_seg_idx];
+    uint64_t elapsed_ms = ((uint64_t)(TickCount() - q->seg_play_start_tick) * 1000u) / 60u;
+    uint64_t seg_end = (q->cur_seg_idx + 1 < q->total_segs) ? q->seg_start_ms[q->cur_seg_idx + 1] : q->total_dur_ms;
+    uint64_t pos = base + elapsed_ms;
+    if (pos > seg_end)
+        pos = seg_end;
+    if (pos > q->total_dur_ms)
+        pos = q->total_dur_ms;
+    return pos;
+}
+
+static void draw_seek_bar(QtStream *q, const Rect *container)
+{
+    if (!q || q->mode == PM_FULL_RAM || q->total_dur_ms == 0 || q->state != ST_PLAYING) {
+        SetRect(&q->seek_rect, 0, 0, 0, 0);
+        return;
+    }
+    Rect bar = {
+        (short)(container->left + 8),
+        (short)(container->bottom - 17),
+        (short)(container->right - 8),
+        (short)(container->bottom - 3)
+    };
+    q->seek_rect = bar;
+
+    char t_cur[16], t_tot[16], lbl[40];
+    uint64_t pos_ms = current_pos_ms(q);
+    fmt_ms(pos_ms, t_cur, sizeof t_cur);
+    fmt_ms(q->total_dur_ms, t_tot, sizeof t_tot);
+    snprintf(lbl, sizeof lbl, "%s / %s", t_cur, t_tot);
+
+    RGBColor bg = {0x2222, 0x2222, 0x2828};
+    RGBColor groove = {0x4444, 0x4444, 0x4C4C};
+    RGBColor fill_c = {0x3333, 0x7777, 0xCCCC};
+    RGBColor thumb_c = {0xFFFF, 0xFFFF, 0xFFFF};
+    RGBColor fg = {0xE0E0, 0xE0E0, 0xE0E0};
+
+    RGBBackColor(&bg);
+    EraseRect(&bar);
+
+    TextFont(3);
+    TextSize(9);
+    TextFace(0);
+    Str255 ps;
+    to_pstr(lbl, ps);
+    short lw = StringWidth(ps);
+    RGBForeColor(&fg);
+    MoveTo((short)(bar.right - lw - 4), (short)(bar.bottom - 3));
+    DrawString(ps);
+
+    Rect tr = {
+        (short)(bar.top + 4),
+        (short)(bar.left + 4),
+        (short)(bar.bottom - 4),
+        (short)(bar.right - lw - 12)
+    };
+    if (tr.right > tr.left + 20) {
+        RGBForeColor(&groove);
+        PaintRect(&tr);
+        short tw = (short)(tr.right - tr.left);
+        short px = (short)((pos_ms * (uint64_t)tw) / q->total_dur_ms);
+        if (px > tw)
+            px = tw;
+        if (px > 0) {
+            Rect fl = {tr.top, tr.left, tr.bottom, (short)(tr.left + px)};
+            RGBForeColor(&fill_c);
+            PaintRect(&fl);
+        }
+        Rect th = {(short)(tr.top - 2), (short)(tr.left + px - 3), (short)(tr.bottom + 2), (short)(tr.left + px + 3)};
+        if (th.left < tr.left)
+            OffsetRect(&th, (short)(tr.left - th.left), 0);
+        if (th.right > tr.right)
+            OffsetRect(&th, (short)(tr.right - th.right), 0);
+        RGBForeColor(&thumb_c);
+        PaintRect(&th);
+    }
+    ForeColor(blackColor);
+    BackColor(whiteColor);
 }
 
 static void draw_fs_win(QtStream *q)
@@ -863,8 +970,10 @@ static void draw_fs_win(QtStream *q)
         MoveTo((short)(bounds.left + 10), (short)(bounds.top + 14));
         DrawString((ConstStr255Param) "\pEsc or Cmd+F to exit fullscreen");
     }
-    if (q->state == ST_PLAYING && q->mc && q->mc_visible)
+    if (q->state == ST_PLAYING && q->mc && q->mc_visible) {
         QT.MCDraw(q->mc, q->fs_win);
+        draw_seek_bar(q, &bounds);
+    }
     ForeColor(blackColor);
     BackColor(whiteColor);
     SetPort(saved);
@@ -1000,6 +1109,7 @@ static bool activate_ram_movie(QtStream *q, QtRamMovie *rm, int seg_idx)
     q->cur_rm = *rm;
     memset(rm, 0, sizeof *rm);
     q->cur_seg_idx = seg_idx;
+    q->seg_play_start_tick = TickCount();
     q->state = ST_PLAYING;
 
     if (!attach_controller_to_window(q, target, true)) {
@@ -1195,6 +1305,14 @@ static void finish_probe(QtStream *q)
             q->vid_height = q->slice_plan.height;
         }
         q->total_segs = q->slice_plan.seg_count;
+        au_free(q->seg_start_ms);
+        q->seg_start_ms = au_calloc((size_t)q->total_segs * sizeof(uint64_t));
+        uint64_t acc = 0;
+        for (int i = 0; i < q->total_segs; i++) {
+            q->seg_start_ms[i] = acc;
+            acc += q->slice_plan.segs[i].dur_ms;
+        }
+        q->total_dur_ms = acc;
         q->state = ST_FETCH_SEG0;
         set_status(q, "Buffering...");
         start_segment_fetch(q, 0);
@@ -1236,6 +1354,19 @@ static void finish_probe(QtStream *q)
         return;
     }
     q->total_segs = q->dash_group_count;
+    au_free(q->seg_start_ms);
+    q->seg_start_ms = au_calloc((size_t)q->total_segs * sizeof(uint64_t));
+    if (q->two_track && q->v_sidx.ok) {
+        for (int i = 0; i < q->total_segs; i++)
+            q->seg_start_ms[i] = (q->v_sidx.segs[q->dash_groups[i].v_s0].pts * 1000u) / q->v_sidx.timescale;
+        const AuDashSidxSeg *last = &q->v_sidx.segs[q->v_sidx.seg_count - 1];
+        q->total_dur_ms = ((last->pts + last->duration) * 1000u) / q->v_sidx.timescale;
+    } else if (q->a_sidx.ok) {
+        for (int i = 0; i < q->total_segs; i++)
+            q->seg_start_ms[i] = (q->a_sidx.segs[q->dash_groups[i].a_s0].pts * 1000u) / q->a_sidx.timescale;
+        const AuDashSidxSeg *last = &q->a_sidx.segs[q->a_sidx.seg_count - 1];
+        q->total_dur_ms = ((last->pts + last->duration) * 1000u) / q->a_sidx.timescale;
+    }
     q->state = ST_FETCH_SEG0;
     set_status(q, "Buffering...");
     start_segment_fetch(q, 0);
@@ -1614,6 +1745,16 @@ void qt_stream_idle(QtStream *q)
             q->last_done_tick = now;
             done = QT.IsMovieDone(q->cur_rm.movie);
         }
+        if (q->mode != PM_FULL_RAM && q->total_dur_ms > 0 && (now - q->last_seek_draw_tick) >= 30UL) {
+            q->last_seek_draw_tick = now;
+            if (q->fs_win) {
+                Rect b;
+                GetWindowPortBounds(q->fs_win, &b);
+                draw_seek_bar(q, &b);
+            } else {
+                draw_seek_bar(q, &q->rect);
+            }
+        }
         SetPort(saved);
 
         if (done) {
@@ -1715,6 +1856,7 @@ void qt_stream_draw(QtStream *q)
             DrawString(ps);
         }
         QT.MCDraw(q->mc, q->win);
+        draw_seek_bar(q, &q->rect);
     } else {
         RGBForeColor(&fg);
         TextFont(3);
@@ -1769,6 +1911,64 @@ void qt_stream_activate(QtStream *q, bool active)
     SetPort(saved);
 }
 
+static void seek_to_ms(QtStream *q, uint64_t target_ms)
+{
+    if (!q || q->mode == PM_FULL_RAM || !q->seg_start_ms || q->total_segs <= 0)
+        return;
+    int target_seg = 0;
+    for (int i = 0; i < q->total_segs; i++) {
+        if (q->seg_start_ms[i] <= target_ms)
+            target_seg = i;
+        else
+            break;
+    }
+
+    if (target_seg == q->cur_seg_idx + 1 && q->next_rm.movie) {
+        QtRamMovie ready = q->next_rm;
+        q->next_rm = q->next2_rm;
+        memset(&q->next2_rm, 0, sizeof q->next2_rm);
+        activate_ram_movie(q, &ready, target_seg);
+        return;
+    }
+    if (target_seg == q->cur_seg_idx + 2 && q->next2_rm.movie) {
+        dispose_ram_movie(&q->next_rm);
+        QtRamMovie ready = q->next2_rm;
+        memset(&q->next2_rm, 0, sizeof q->next2_rm);
+        activate_ram_movie(q, &ready, target_seg);
+        return;
+    }
+
+    if (q->xfer) {
+        au_http_cancel(q->xfer);
+        q->xfer = NULL;
+    }
+    au_mp4_scan_free(&q->scan);
+    au_free(q->audio_self_moov);
+    q->audio_self_moov = NULL;
+    q->audio_self_moov_len = 0;
+    dispose_ram_movie(&q->next_rm);
+    dispose_ram_movie(&q->next2_rm);
+    q->pending_range_jump = false;
+    q->pending_next_chunk = false;
+    q->pending_phase_done = false;
+    q->pending_fail = false;
+
+    if (q->mc) {
+        WindowPtr aw = active_qt_win(q);
+        GrafPtr saved;
+        GetPort(&saved);
+        if (aw)
+            SetPort((GrafPtr)aw);
+        QT.DisposeMovieController(q->mc);
+        q->mc = NULL;
+        SetPort(saved);
+    }
+    dispose_ram_movie(&q->cur_rm);
+    q->state = ST_WAIT_NEXT_SEG;
+    set_status(q, "Seeking...");
+    start_segment_fetch(q, target_seg);
+}
+
 bool qt_stream_event(QtStream *q, const EventRecord *ev)
 {
     if (!q || !ev)
@@ -1808,6 +2008,22 @@ bool qt_stream_event(QtStream *q, const EventRecord *ev)
                 GrafPtr saved;
                 GetPort(&saved);
                 SetPort((GrafPtr)q->fs_win);
+                Point pt = ev->where;
+                GlobalToLocal(&pt);
+                if (q->mode != PM_FULL_RAM && q->total_dur_ms > 0 && PtInRect(pt, &q->seek_rect)) {
+                    short sw = (short)(q->seek_rect.right - q->seek_rect.left - 64);
+                    if (sw > 20) {
+                        long dx = pt.h - (q->seek_rect.left + 4);
+                        if (dx < 0)
+                            dx = 0;
+                        if (dx > sw)
+                            dx = sw;
+                        uint64_t t_ms = ((uint64_t)dx * q->total_dur_ms) / (uint64_t)sw;
+                        SetPort(saved);
+                        seek_to_ms(q, t_ms);
+                        return true;
+                    }
+                }
                 if (q->mc)
                     (void)QT.MCIsPlayerEvent(q->mc, ev);
                 SetPort(saved);
@@ -1825,6 +2041,20 @@ bool qt_stream_event(QtStream *q, const EventRecord *ev)
         SetPort((GrafPtr)q->win);
         Point pt = ev->where;
         GlobalToLocal(&pt);
+        if (q->mode != PM_FULL_RAM && q->total_dur_ms > 0 && PtInRect(pt, &q->seek_rect)) {
+            short sw = (short)(q->seek_rect.right - q->seek_rect.left - 64);
+            if (sw > 20) {
+                long dx = pt.h - (q->seek_rect.left + 4);
+                if (dx < 0)
+                    dx = 0;
+                if (dx > sw)
+                    dx = sw;
+                uint64_t t_ms = ((uint64_t)dx * q->total_dur_ms) / (uint64_t)sw;
+                SetPort(saved);
+                seek_to_ms(q, t_ms);
+                return true;
+            }
+        }
         if (!PtInRect(pt, &q->mc_rect)) {
             SetPort(saved);
             return false;
