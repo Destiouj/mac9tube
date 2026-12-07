@@ -1870,13 +1870,14 @@ void qt_stream_idle(QtStream *q)
             return;
         }
         au_mp4_scan_seek(&q->scan, off);
-        start_http_range(q, q->video_url, off, QT_PROG_PROBE_BYTES);
+        start_http_range(q, (q->mode == PM_PROXY_AUDIO) ? q->audio_url : q->video_url, off, QT_PROG_PROBE_BYTES);
         return;
     }
     if (q->pending_next_chunk) {
         q->pending_next_chunk = false;
         if (q->state == ST_INIT_PROBE) {
-            start_http_range(q, q->video_url, q->scan.pos, QT_PROG_PROBE_BYTES);
+            start_http_range(q, (q->mode == PM_PROXY_AUDIO) ? q->audio_url : q->video_url, q->scan.pos,
+                             QT_PROG_PROBE_BYTES);
         } else {
             const char *url = (q->fetch_second_phase || (q->want_video && !q->two_track)) ? q->video_url : q->audio_url;
             start_http_range(q, url, q->req_base + q->track_written, QT_CHUNK_BYTES);
