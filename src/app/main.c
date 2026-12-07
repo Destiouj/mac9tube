@@ -566,7 +566,7 @@ static pascal void scroll_action(ControlHandle ctl, SInt16 part)
     }
 }
 
-static void handle_mouse_down(const EventRecord *ev)
+static void handle_mouse_down(EventRecord *ev)
 {
     WindowPtr hit_win = NULL;
     short part = FindWindow(ev->where, &hit_win);
@@ -833,8 +833,8 @@ int main(void)
                 }
                 break;
             case osEvt:
-                if (((ev.message >> 24) & 0xFF) == suspendResumeMessage) {
-                    g_app.active = (ev.message & resumeFlag) != 0;
+                if (((ev.message >> 24) & 0xFF) == 0x01) {
+                    g_app.active = (ev.message & 1) != 0;
                     qt_stream_activate(g_app.qt, g_app.active);
                 }
                 break;
