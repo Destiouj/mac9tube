@@ -618,6 +618,8 @@ void au_ot_net_stats(const AuOtNet *n, AuOtNetStats *out)
     *out = n->stats;
 }
 
+AuOtClient *au_ot_net_client(AuOtNet *n) { return n ? &n->client : NULL; }
+
 void au_ot_net_free(AuOtNet *n)
 {
     if (!n)

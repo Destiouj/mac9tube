@@ -1,3 +1,4 @@
+#include "app/local_proxy.h"
 #include "app/updater.h"
 #include "app/yt_innertube.h"
 #include "media/mp4ref.h"
@@ -149,6 +150,29 @@ static void test_updater_parse(void)
     CHECK(strcmp(red.url, "https://github.com/Destiouj/mac9tube/releases/download/v0.1.9/Mac9Tube-0.1.9.app.bin") == 0);
 }
 
+static void test_local_proxy_parse(void)
+{
+    const char *req1 = "GET /7/v.mp4 HTTP/1.1\r\nHost: 127.0.0.1:19090\r\nRange: bytes=1024-65535\r\n\r\n";
+    ProxyHttpReq pr;
+    CHECK(local_proxy_parse_req(req1, strlen(req1), &pr));
+    CHECK(pr.ok && !pr.is_head && pr.session_id == 7 && pr.route_idx == 0);
+    CHECK(pr.has_range && pr.range_start == 1024 && pr.range_end == 65535);
+
+    const char *req2 = "HEAD /12/a.m4a HTTP/1.1\r\nRange: bytes=4096-\r\n\r\n";
+    CHECK(local_proxy_parse_req(req2, strlen(req2), &pr));
+    CHECK(pr.ok && pr.is_head && pr.session_id == 12 && pr.route_idx == 1);
+    CHECK(pr.has_range && pr.range_start == 4096 && pr.range_end == UINT64_MAX);
+
+    CHECK(local_proxy_parse_content_range("bytes 0-131071/11819388") == 11819388);
+    CHECK(local_proxy_parse_content_range("bytes 0-100/*") == 0);
+
+    char hdr[384];
+    size_t n = local_proxy_format_resp(hdr, sizeof hdr, true, "video/mp4", 0, 1023, 4096, true);
+    CHECK(n > 0 && strstr(hdr, "206 Partial Content") != NULL);
+    CHECK(strstr(hdr, "Content-Range: bytes 0-1023/4096") != NULL);
+    CHECK(strstr(hdr, "Content-Length: 1024") != NULL);
+}
+
 int main(void)
 {
     test_vid_extract();
@@ -156,6 +180,7 @@ int main(void)
     test_player_parse();
     test_playlist_extract_and_parse();
     test_updater_parse();
+    test_local_proxy_parse();
     printf("test_mac9tube: all checks passed\n");
     return 0;
 }

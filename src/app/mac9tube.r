@@ -93,7 +93,8 @@ resource 'MENU' (132) {
 		"720p", noIcon, noKey, noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Fullscreen Video", noIcon, noKey, noMark, plain;
-		"Auto-Play Next", noIcon, noKey, noMark, plain
+		"Auto-Play Next", noIcon, noKey, noMark, plain;
+		"Download Full Video (RAM)", noIcon, noKey, noMark, plain
 	}
 };
 

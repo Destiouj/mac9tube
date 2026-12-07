@@ -48,6 +48,11 @@ typedef struct AuOtNetbuf {
     UInt8 *buf;
 } AuOtNetbuf;
 
+typedef struct AuOtBind {
+    AuOtNetbuf addr;
+    UInt32 qlen;
+} AuOtBind;
+
 typedef struct AuOtCall {
     AuOtNetbuf addr;
     AuOtNetbuf opt;
@@ -77,6 +82,7 @@ enum {
 
 /* Events (OTEventCode). */
 enum {
+    kAuOtEvListen = 0x0001,
     kAuOtEvConnect = 0x0002,
     kAuOtEvData = 0x0004,
     kAuOtEvDisconnect = 0x0010,
@@ -84,6 +90,8 @@ enum {
     kAuOtEvGoData = 0x0100
 };
 #define kAuOtEvBindComplete ((AuOtEvent)0x20000001UL)
+#define kAuOtEvUnbindComplete ((AuOtEvent)0x20000002UL)
+#define kAuOtEvAcceptComplete ((AuOtEvent)0x20000003UL)
 #define kAuOtEvOpenComplete ((AuOtEvent)0x20000007UL)
 #define kAuOtEvDnrStringToAddrComplete ((AuOtEvent)0x10000001UL)
 
@@ -109,10 +117,13 @@ extern pascal OSStatus OTAsyncOpenInternetServicesPriv(AuOtConfig *cfg, UInt32 o
 extern pascal OSStatus OTCloseProviderPriv(AuOtRef ref, AuOtClient *client);
 extern pascal OSStatus OTSetNonBlocking(AuOtRef ref);
 extern pascal OSStatus OTBind(AuOtRef ep, void *req, void *ret);
+extern pascal OSStatus OTListen(AuOtRef ep, AuOtCall *call);
+extern pascal OSStatus OTAccept(AuOtRef ep, AuOtRef res_ep, AuOtCall *call);
 extern pascal OSStatus OTConnect(AuOtRef ep, AuOtCall *snd, AuOtCall *rcv);
 extern pascal OSStatus OTRcvConnect(AuOtRef ep, AuOtCall *call);
 extern pascal OSStatus OTRcvDisconnect(AuOtRef ep, void *discon);
 extern pascal OSStatus OTRcvOrderlyDisconnect(AuOtRef ep);
+extern pascal OSStatus OTSndOrderlyDisconnect(AuOtRef ep);
 extern pascal AuOtResult OTLook(AuOtRef ep);
 extern pascal AuOtResult OTSnd(AuOtRef ep, void *buf, UInt32 n, UInt32 flags);
 extern pascal AuOtResult OTRcv(AuOtRef ep, void *buf, UInt32 n, UInt32 *flags);

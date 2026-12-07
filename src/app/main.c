@@ -13,6 +13,7 @@
 #include "platform/macos9/entropy.h"
 #include "platform/macos9/net_ot.h"
 
+#include "local_proxy.h"
 #include "prefs.h"
 #include "qt_stream.h"
 #include "updater.h"
@@ -62,7 +63,8 @@ enum {
     kOpt480 = 7,
     kOpt720 = 8,
     kOptFullscreen = 10,
-    kOptAutoNext = 11
+    kOptAutoNext = 11,
+    kOptRamFull = 12
 };
 
 typedef struct App {
@@ -74,6 +76,7 @@ typedef struct App {
     AuOtNet *ot;
     AuNet *net;
     AuRootStore *roots;
+    LocalProxy *proxy;
     YtClient *yt;
 
     /* Window & Controls */
@@ -188,7 +191,7 @@ static void sync_menus(void)
             EnableItem(fm, kFileNext);
         else
             DisableItem(fm, kFileNext);
-        if (can_save && g_app.want_video)
+        if (qt_stream_is_playing(g_app.qt) && g_app.want_video)
             EnableItem(fm, kFileFullscreen);
         else
             DisableItem(fm, kFileFullscreen);
@@ -205,6 +208,7 @@ static void sync_menus(void)
         CheckItem(om, kOpt720, g_app.prefs.video_res == 720);
         CheckItem(om, kOptFullscreen, g_app.prefs.play_fullscreen);
         CheckItem(om, kOptAutoNext, g_app.prefs.auto_next);
+        CheckItem(om, kOptRamFull, g_app.prefs.buffer_full_ram);
     }
 }
 
@@ -266,7 +270,7 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
     set_banner(msg);
 
     qt_stream_play(g_app.qt, info, g_app.want_video, g_app.prefs.video_res, g_app.prefs.play_fullscreen,
-                   &g_app.player_rect);
+                   g_app.prefs.buffer_full_ram, &g_app.player_rect);
     yt_media_info_free(info);
     sync_menus();
 }
@@ -677,6 +681,9 @@ static void handle_menu(long choice)
         case kOptAutoNext:
             g_app.prefs.auto_next = !g_app.prefs.auto_next;
             break;
+        case kOptRamFull:
+            g_app.prefs.buffer_full_ram = !g_app.prefs.buffer_full_ram;
+            break;
         default:
             changed = false;
             break;
@@ -882,6 +889,7 @@ static void init_network(void)
     else
         snprintf(g_app.banner_msg, sizeof g_app.banner_msg, "Root store warning: %s", rerr);
 
+    g_app.proxy = local_proxy_new(g_app.ot, g_app.net);
     g_app.yt = yt_client_new(g_app.net);
 }
 
@@ -911,7 +919,7 @@ int main(void)
     if (!init_window())
         return 1;
 
-    g_app.qt = qt_stream_new(g_app.win, g_app.net);
+    g_app.qt = qt_stream_new(g_app.win, g_app.net, g_app.proxy);
     g_app.want_video = g_app.prefs.default_video;
     updater_init(g_app.net, &g_app.running, g_app.prefs.check_updates, set_banner);
     if (!qt_stream_available())
@@ -924,8 +932,8 @@ int main(void)
     g_app.active = true;
 
     while (g_app.running) {
-        bool hot = yt_client_busy(g_app.yt) || qt_stream_is_busy(g_app.qt) || updater_busy() ||
-                   (g_app.net && au_net_active(g_app.net) > 0);
+        bool hot = yt_client_busy(g_app.yt) || qt_stream_is_busy(g_app.qt) || local_proxy_busy(g_app.proxy) ||
+                   updater_busy() || (g_app.net && au_net_active(g_app.net) > 0);
         EventRecord ev;
         if (WaitNextEvent(everyEvent, &ev, hot ? 1L : 8L, NULL)) {
             if (g_app.entropy)
@@ -971,6 +979,8 @@ int main(void)
             au_net_pump(g_app.net);
         if (g_app.ot)
             au_ot_net_idle(g_app.ot);
+        if (g_app.proxy)
+            local_proxy_idle(g_app.proxy);
         if (g_app.yt)
             yt_client_idle(g_app.yt);
         if (g_app.qt) {
@@ -990,6 +1000,7 @@ int main(void)
     updater_shutdown();
     qt_stream_free(g_app.qt);
     yt_client_free(g_app.yt);
+    local_proxy_free(g_app.proxy);
     if (g_app.net)
         au_net_free(g_app.net);
     if (g_app.roots)

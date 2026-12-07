@@ -33,6 +33,9 @@ const AuNetOps *au_ot_net_ops(AuOtNet *n);
 void au_ot_net_idle(AuOtNet *n);
 /* A lookup, connection attempt or open connection exists. */
 bool au_ot_net_busy(const AuOtNet *n);
+/* Shared Open Transport client record (for in-process loopback listeners). */
+struct AuOtClient;
+struct AuOtClient *au_ot_net_client(AuOtNet *n);
 
 /* Counters for diagnostics. */
 typedef struct AuOtNetStats {

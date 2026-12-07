@@ -1,11 +1,19 @@
-/* Embedded & Fullscreen QuickTime 6 HTTPS DASH/MP4 streamer for Mac9Tube (Mac OS 9).
- * Streams YouTube M4A audio (itag 140/139) or synchronized H.264 video + M4A
- * audio into a B-frame-reordered self-contained QuickTime 6 .mov. */
+/* Embedded & Fullscreen QuickTime 6 HTTPS streamer for Mac9Tube (Mac OS 9).
+ *
+ * Default mode (Quiet Stream, no HDD): fetches only the MP4 'moov' box (or
+ * DASH 'moof' headers), opens a QuickTime 6 Reference Movie in RAM via
+ * NewMovieFromHandle, and streams media on demand through the in-process
+ * 127.0.0.1 Open Transport loopback proxy. Zero disk writes.
+ *
+ * Optional RAM mode (buffer_full_ram=true): downloads the full track(s) into
+ * Mac OS 9 Temporary Memory (TempNewHandle) — still zero disk writes during
+ * playback — and enables File > Save Movie... directly from RAM. */
 #ifndef MAC9TUBE_QT_STREAM_H
 #define MAC9TUBE_QT_STREAM_H
 
 #include <Multiverse.h>
 
+#include "local_proxy.h"
 #include "net/net.h"
 #include "yt_innertube.h"
 
@@ -18,16 +26,14 @@ void qt_stream_init(void);
 void qt_stream_quit(void);
 bool qt_stream_available(void);
 
-QtStream *qt_stream_new(WindowPtr win, AuNet *net);
+QtStream *qt_stream_new(WindowPtr win, AuNet *net, LocalProxy *proxy);
 void qt_stream_free(QtStream *q);
 
 /* Starts streaming the resolved YtMediaInfo into player_rect (window-local).
- * want_video=false streams M4A audio only; want_video=true picks the H.264
- * resolution closest to target_res (144/240/360/480/720) and muxes with M4A.
- * When fullscreen=true and want_video=true, opens a borderless fullscreen
- * QuickTime window as soon as buffering finishes. */
+ * buffer_full_ram=false streams live without downloading the whole video or
+ * writing to disk; buffer_full_ram=true downloads the full track into RAM. */
 bool qt_stream_play(QtStream *q, const YtMediaInfo *info, bool want_video, int target_res, bool fullscreen,
-                    const Rect *player_rect);
+                    bool buffer_full_ram, const Rect *player_rect);
 void qt_stream_stop(QtStream *q);
 void qt_stream_set_rect(QtStream *q, const Rect *player_rect);
 
