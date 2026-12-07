@@ -930,14 +930,17 @@ int main(void)
 
     g_app.running = true;
     g_app.active = true;
+    unsigned long last_ctrl_tick = 0;
+    unsigned long last_bg_net_tick = 0;
 
     while (g_app.running) {
-        bool fast = qt_stream_is_downloading(g_app.qt) || local_proxy_busy(g_app.proxy) ||
-                    yt_client_busy(g_app.yt) || updater_busy() ||
-                    (g_app.net && au_net_active(g_app.net) > 0);
-        bool hot = fast || qt_stream_is_busy(g_app.qt);
+        bool playing = qt_stream_is_playing(g_app.qt);
+        bool urgent_net = qt_stream_is_downloading(g_app.qt) || yt_client_busy(g_app.yt) || updater_busy() ||
+                          local_proxy_needs_net(g_app.proxy);
+        bool hot = urgent_net || playing || local_proxy_busy(g_app.proxy) ||
+                   (g_app.net && au_net_active(g_app.net) > 0);
         EventRecord ev;
-        if (WaitNextEvent(everyEvent, &ev, fast ? 0L : (hot ? 1L : 8L), NULL)) {
+        if (WaitNextEvent(everyEvent, &ev, (urgent_net || playing) ? 0L : (hot ? 1L : 8L), NULL)) {
             if (g_app.entropy)
                 au_mac_entropy_event(g_app.entropy, &ev);
             if (!updater_handle_event(&ev) && !prefs_win_handle_event(&ev) &&
@@ -982,20 +985,33 @@ int main(void)
                 play_track_at(g_app.playing_idx + 1);
             }
         }
-        if (g_app.entropy)
-            au_mac_entropy_idle(g_app.entropy);
-        if (g_app.net)
-            au_net_pump(g_app.net);
-        if (g_app.ot)
-            au_ot_net_idle(g_app.ot);
+
+        /* Always drive local 127.0.0.1 loopback immediately from RAM cache.
+         * Pace background TLS 1.3 refills gently during video playback so
+         * mbedTLS decryption never starves QuickTime H.264 frame decoding. */
         if (g_app.proxy)
             local_proxy_idle(g_app.proxy);
+
+        unsigned long now = TickCount();
+        bool pump_net = !playing || urgent_net || (now - last_bg_net_tick) >= 3UL;
+        if (pump_net) {
+            last_bg_net_tick = now;
+            if (g_app.entropy)
+                au_mac_entropy_idle(g_app.entropy);
+            if (g_app.net)
+                au_net_pump(g_app.net);
+            if (g_app.ot)
+                au_ot_net_idle(g_app.ot);
+        }
+
         if (g_app.yt)
             yt_client_idle(g_app.yt);
         updater_idle();
-        if (g_app.win && g_app.active && !prefs_win_is_open() && !qt_stream_is_fullscreen(g_app.qt))
+        if (g_app.win && g_app.active && !playing && !prefs_win_is_open() && !qt_stream_is_fullscreen(g_app.qt) &&
+            (now - last_ctrl_tick) >= 15UL) {
+            last_ctrl_tick = now;
             IdleControls(g_app.win);
-        sync_menus();
+        }
     }
 
     prefs_win_close();

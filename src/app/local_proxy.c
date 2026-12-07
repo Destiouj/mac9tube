@@ -19,10 +19,10 @@
 enum {
     kProxyRoutes = 2,
     kProxyWorkers = 6,
-    kRouteCacheCap = 1024u * 1024u, /* 1 MB sliding read-ahead cache per route */
-    kRouteFetchChunk = 512u * 1024u,
-    kRouteRefillLow = 384u * 1024u,
-    kProxySendSlice = 32768u
+    kRouteCacheCap = 2048u * 1024u, /* 2 MB sliding read-ahead cache per route */
+    kRouteFetchChunk = 128u * 1024u, /* smaller TLS bursts so H.264 playback never stalls */
+    kRouteRefillLow = 768u * 1024u,
+    kProxySendSlice = 65536u
 };
 
 typedef enum {
@@ -621,6 +621,24 @@ bool local_proxy_busy(const LocalProxy *p)
         WorkerState st = p->workers[i].state;
         if (st == WS_RECV_REQ || st == WS_SERVING || st == WS_DRAINING)
             return true;
+    }
+    return false;
+}
+
+/* True when a QuickTime worker is actively blocked waiting for uncached bytes. */
+bool local_proxy_needs_net(const LocalProxy *p)
+{
+    if (!p)
+        return false;
+    for (int i = 0; i < kProxyWorkers; i++) {
+        const ProxyWorker *w = &p->workers[i];
+        if (w->state == WS_SERVING && w->session_id == p->session_id && w->route_idx >= 0 &&
+            w->route_idx < kProxyRoutes) {
+            const ProxyRoute *rt = &p->routes[w->route_idx];
+            uint64_t c_end = rt->cache_start + rt->cache_len;
+            if (w->cur_off < rt->cache_start || w->cur_off >= c_end)
+                return true;
+        }
     }
     return false;
 }

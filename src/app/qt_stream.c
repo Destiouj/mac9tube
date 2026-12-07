@@ -229,6 +229,7 @@ struct QtStream {
     bool auto_started;
     bool movie_finished;
     bool finished_reported;
+    unsigned long last_done_tick;
 };
 
 static WindowPtr active_qt_win(const QtStream *q) { return q->fs_win ? q->fs_win : q->win; }
@@ -601,11 +602,19 @@ static Rect compute_fitted_mc_rect(const QtStream *q, const Rect *container)
     if (avail_h < 48)
         avail_h = 48;
 
-    long fit_w = avail_w;
-    long fit_h = (fit_w * vh) / vw;
-    if (fit_h > avail_h) {
-        fit_h = avail_h;
-        fit_w = (fit_h * vw) / vh;
+    /* In fullscreen, use 1:1 native pixel size when it fits so QuickTime
+     * blits directly without expensive CPU CopyBits scaling. */
+    long fit_w, fit_h;
+    if (q->fs_win && vw <= avail_w && vh <= avail_h) {
+        fit_w = vw;
+        fit_h = vh;
+    } else {
+        fit_w = avail_w;
+        fit_h = (fit_w * vh) / vw;
+        if (fit_h > avail_h) {
+            fit_h = avail_h;
+            fit_w = (fit_h * vw) / vh;
+        }
     }
     if (fit_w < 64)
         fit_w = 64;
@@ -1147,9 +1156,8 @@ void qt_stream_idle(QtStream *q)
         GrafPtr saved;
         GetPort(&saved);
         SetPort((GrafPtr)aw);
+        /* MCIdle already tasks the movie — do not also call MoviesTask(movie, 0). */
         QT.MCIdle(q->mc);
-        if (q->movie && QT.MoviesTask)
-            QT.MoviesTask(q->movie, 0);
         if (q->movie && !q->auto_started && QT.MCDoAction) {
             long ls = QT.GetMovieLoadState ? QT.GetMovieLoadState(q->movie) : kQtLoadStatePlayable;
             if (ls >= kQtLoadStatePlayable) {
@@ -1157,8 +1165,13 @@ void qt_stream_idle(QtStream *q)
                 q->auto_started = true;
             }
         }
-        if (q->movie && q->auto_started && QT.IsMovieDone && !q->finished_reported && QT.IsMovieDone(q->movie))
-            q->movie_finished = true;
+        unsigned long now = TickCount();
+        if (q->movie && q->auto_started && QT.IsMovieDone && !q->finished_reported &&
+            (now - q->last_done_tick) >= 15UL) {
+            q->last_done_tick = now;
+            if (QT.IsMovieDone(q->movie))
+                q->movie_finished = true;
+        }
         SetPort(saved);
     }
 

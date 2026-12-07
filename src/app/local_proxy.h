@@ -38,6 +38,7 @@ void local_proxy_free(LocalProxy *p);
 
 void local_proxy_idle(LocalProxy *p);
 bool local_proxy_busy(const LocalProxy *p);
+bool local_proxy_needs_net(const LocalProxy *p);
 bool local_proxy_ready(const LocalProxy *p);
 uint16_t local_proxy_port(const LocalProxy *p);
 
