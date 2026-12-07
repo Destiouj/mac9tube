@@ -22,7 +22,7 @@ typedef struct YtSearchItem {
 
 typedef struct YtSearchResult {
     bool ok;
-    char error[128];
+    char error[160];
     int count;
     YtSearchItem items[YT_MAX_RESULTS];
 } YtSearchResult;

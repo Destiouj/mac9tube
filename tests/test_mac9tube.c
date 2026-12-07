@@ -1,19 +1,27 @@
 #include "app/yt_innertube.h"
 #include "media/mp4ref.h"
 
-#include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#define CHECK(cond)                                                                         \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                 \
+            exit(1);                                                                        \
+        }                                                                                   \
+    } while (0)
 
 static void test_vid_extract(void)
 {
     char id[16];
-    assert(yt_extract_video_id("dQw4w9WgXcQ", id) && strcmp(id, "dQw4w9WgXcQ") == 0);
-    assert(yt_extract_video_id("https://www.youtube.com/watch?v=jNQXAC9IVRw&t=5s", id) &&
-           strcmp(id, "jNQXAC9IVRw") == 0);
-    assert(yt_extract_video_id("https://youtu.be/K0HSD_i2DvA?si=abc", id) && strcmp(id, "K0HSD_i2DvA") == 0);
-    assert(yt_extract_video_id("https://youtube.com/shorts/abcdefghijk", id) && strcmp(id, "abcdefghijk") == 0);
-    assert(!yt_extract_video_id("daft punk around the world", id));
+    CHECK(yt_extract_video_id("dQw4w9WgXcQ", id) && strcmp(id, "dQw4w9WgXcQ") == 0);
+    CHECK(yt_extract_video_id("https://www.youtube.com/watch?v=jNQXAC9IVRw&t=5s", id) &&
+          strcmp(id, "jNQXAC9IVRw") == 0);
+    CHECK(yt_extract_video_id("https://youtu.be/K0HSD_i2DvA?si=abc", id) && strcmp(id, "K0HSD_i2DvA") == 0);
+    CHECK(yt_extract_video_id("https://youtube.com/shorts/abcdefghijk", id) && strcmp(id, "abcdefghijk") == 0);
+    CHECK(!yt_extract_video_id("daft punk around the world", id));
 }
 
 static void test_search_parse(void)
@@ -25,12 +33,12 @@ static void test_search_parse(void)
         "\"lengthText\":{\"simpleText\":\"4:01\"}}}}";
     YtSearchResult res;
     yt_parse_search_json(sample, strlen(sample), &res);
-    assert(res.ok);
-    assert(res.count == 1);
-    assert(strcmp(res.items[0].video_id, "K0HSD_i2DvA") == 0);
-    assert(strcmp(res.items[0].title, "Daft Punk - Around The World") == 0);
-    assert(strcmp(res.items[0].author, "Daft Punk") == 0);
-    assert(strcmp(res.items[0].duration, "4:01") == 0);
+    CHECK(res.ok);
+    CHECK(res.count == 1);
+    CHECK(strcmp(res.items[0].video_id, "K0HSD_i2DvA") == 0);
+    CHECK(strcmp(res.items[0].title, "Daft Punk - Around The World") == 0);
+    CHECK(strcmp(res.items[0].author, "Daft Punk") == 0);
+    CHECK(strcmp(res.items[0].duration, "4:01") == 0);
 }
 
 static void test_player_parse(void)
@@ -48,14 +56,14 @@ static void test_player_parse(void)
         "]}}";
     YtMediaInfo info;
     yt_parse_player_json("jNQXAC9IVRw", sample, strlen(sample), &info);
-    assert(info.ok);
-    assert(strcmp(info.title, "Me at the zoo") == 0);
-    assert(info.audio_itag == 140);
-    assert(info.audio_len == 309288);
-    assert(strcmp(info.audio_url, "https://rr1.googlevideo.com/audio140&x=2") == 0);
-    assert(info.video_itag == 133);
-    assert(strcmp(info.video_label, "240p") == 0);
-    assert(!info.video_is_muxed);
+    CHECK(info.ok);
+    CHECK(strcmp(info.title, "Me at the zoo") == 0);
+    CHECK(info.audio_itag == 140);
+    CHECK(info.audio_len == 309288);
+    CHECK(strcmp(info.audio_url, "https://rr1.googlevideo.com/audio140&x=2") == 0);
+    CHECK(info.video_itag == 133);
+    CHECK(strcmp(info.video_label, "240p") == 0);
+    CHECK(!info.video_is_muxed);
     yt_media_info_free(&info);
 }
 
