@@ -14,6 +14,7 @@
 #include "platform/macos9/net_ot.h"
 
 #include "qt_stream.h"
+#include "updater.h"
 #include "version.h"
 #include "yt_innertube.h"
 
@@ -38,7 +39,8 @@ enum {
     kFileFocus = 1,
     kFileSave = 2,
     kFileStop = 4,
-    kFileQuit = 6,
+    kFileUpdate = 5,
+    kFileQuit = 7,
 
     kEditCut = 1,
     kEditCopy = 2,
@@ -531,6 +533,9 @@ static void handle_menu(long choice)
         case kFileStop:
             do_stop();
             break;
+        case kFileUpdate:
+            updater_check_now();
+            break;
         case kFileQuit:
             g_app.running = false;
             break;
@@ -795,6 +800,7 @@ int main(void)
         return 1;
 
     g_app.qt = qt_stream_new(g_app.win, g_app.net);
+    updater_init(g_app.net, &g_app.running, set_banner);
     if (!qt_stream_available())
         set_banner("Warning: QuickTime 6 was not detected on this Mac.");
     else if (!g_app.banner_msg[0])
@@ -805,41 +811,43 @@ int main(void)
     g_app.active = true;
 
     while (g_app.running) {
-        bool hot = yt_client_busy(g_app.yt) || qt_stream_is_busy(g_app.qt) ||
+        bool hot = yt_client_busy(g_app.yt) || qt_stream_is_busy(g_app.qt) || updater_busy() ||
                    (g_app.net && au_net_active(g_app.net) > 0);
         EventRecord ev;
         if (WaitNextEvent(everyEvent, &ev, hot ? 1L : 8L, NULL)) {
             if (g_app.entropy)
                 au_mac_entropy_event(g_app.entropy, &ev);
-            switch (ev.what) {
-            case mouseDown:
-                handle_mouse_down(&ev);
-                break;
-            case keyDown:
-            case autoKey:
-                handle_key_down(&ev);
-                break;
-            case updateEvt:
-                if ((WindowPtr)ev.message == g_app.win) {
-                    BeginUpdate(g_app.win);
-                    draw_window();
-                    EndUpdate(g_app.win);
+            if (!updater_handle_event(&ev)) {
+                switch (ev.what) {
+                case mouseDown:
+                    handle_mouse_down(&ev);
+                    break;
+                case keyDown:
+                case autoKey:
+                    handle_key_down(&ev);
+                    break;
+                case updateEvt:
+                    if ((WindowPtr)ev.message == g_app.win) {
+                        BeginUpdate(g_app.win);
+                        draw_window();
+                        EndUpdate(g_app.win);
+                    }
+                    break;
+                case activateEvt:
+                    if ((WindowPtr)ev.message == g_app.win) {
+                        g_app.active = (ev.modifiers & activeFlag) != 0;
+                        qt_stream_activate(g_app.qt, g_app.active);
+                    }
+                    break;
+                case osEvt:
+                    if (((ev.message >> 24) & 0xFF) == 0x01) {
+                        g_app.active = (ev.message & 1) != 0;
+                        qt_stream_activate(g_app.qt, g_app.active);
+                    }
+                    break;
+                default:
+                    break;
                 }
-                break;
-            case activateEvt:
-                if ((WindowPtr)ev.message == g_app.win) {
-                    g_app.active = (ev.modifiers & activeFlag) != 0;
-                    qt_stream_activate(g_app.qt, g_app.active);
-                }
-                break;
-            case osEvt:
-                if (((ev.message >> 24) & 0xFF) == 0x01) {
-                    g_app.active = (ev.message & 1) != 0;
-                    qt_stream_activate(g_app.qt, g_app.active);
-                }
-                break;
-            default:
-                break;
             }
         }
 
@@ -853,11 +861,13 @@ int main(void)
             yt_client_idle(g_app.yt);
         if (g_app.qt)
             qt_stream_idle(g_app.qt);
+        updater_idle();
         if (g_app.win && g_app.active)
             IdleControls(g_app.win);
         sync_buttons();
     }
 
+    updater_shutdown();
     qt_stream_free(g_app.qt);
     yt_client_free(g_app.yt);
     if (g_app.net)
@@ -872,5 +882,6 @@ int main(void)
         DisposeWindow(g_app.win);
     qt_stream_quit();
     UnregisterAppearanceClient();
+    updater_finish_relaunch();
     return 0;
 }

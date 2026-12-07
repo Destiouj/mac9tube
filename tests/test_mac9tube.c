@@ -1,3 +1,4 @@
+#include "app/updater.h"
 #include "app/yt_innertube.h"
 #include "media/mp4ref.h"
 
@@ -67,11 +68,38 @@ static void test_player_parse(void)
     yt_media_info_free(&info);
 }
 
+static void test_updater_parse(void)
+{
+    CHECK(updater_compare_ver("0.1.6", "0.1.5") > 0);
+    CHECK(updater_compare_ver("v0.1.5", "0.1.5") == 0);
+    CHECK(updater_compare_ver("0.1.4", "0.1.5") < 0);
+
+    const char *gh =
+        "{\"tag_name\":\"v0.1.6\",\"body\":\"Fix 403\\nAdd updater\","
+        "\"assets\":["
+        "{\"name\":\"Mac9Tube-0.1.6.hqx\",\"size\":1479540,"
+        "\"browser_download_url\":\"https://github.com/Destiouj/mac9tube/releases/download/v0.1.6/Mac9Tube-0.1.6.hqx\"},"
+        "{\"name\":\"Mac9Tube-0.1.6.app.bin\",\"size\":1106304,"
+        "\"browser_download_url\":\"https://github.com/Destiouj/mac9tube/releases/download/v0.1.6/Mac9Tube-0.1.6.app.bin\"}"
+        "]}";
+    UpRelease rel;
+    CHECK(updater_parse_github_release(gh, strlen(gh), &rel));
+    CHECK(strcmp(rel.version, "0.1.6") == 0);
+    CHECK(rel.size == 1106304);
+    CHECK(strstr(rel.url, "Mac9Tube-0.1.6.app.bin") != NULL);
+
+    UpRelease red;
+    CHECK(updater_parse_redirect_tag("https://github.com/Destiouj/mac9tube/releases/tag/v0.1.9", &red));
+    CHECK(strcmp(red.version, "0.1.9") == 0);
+    CHECK(strcmp(red.url, "https://github.com/Destiouj/mac9tube/releases/download/v0.1.9/Mac9Tube-0.1.9.app.bin") == 0);
+}
+
 int main(void)
 {
     test_vid_extract();
     test_search_parse();
     test_player_parse();
+    test_updater_parse();
     printf("test_mac9tube: all checks passed\n");
     return 0;
 }

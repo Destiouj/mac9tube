@@ -44,6 +44,7 @@ resource 'MENU' (129) {
 		"Save Movie As...", noIcon, "S", noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Stop Playback", noIcon, ".", noMark, plain;
+		"Check for Updates...", noIcon, "U", noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Quit", noIcon, "Q", noMark, plain
 	}
@@ -141,5 +142,26 @@ resource 'DITL' (138) {
 			"Standalone YouTube M4A & MP4 streamer for PowerPC Mac OS 9.\r"
 			"Native TLS 1.3 + Innertube + QuickTime 6 DASH rewriter.\r"
 			"No proxy or external server required." }
+	}
+};
+
+/* 139: Update Available confirmation (1 = Update, 2 = Later) */
+resource 'ALRT' (139) {
+	{0, 0, 152, 420}, 139,
+	{
+		OK, visible, sound1;
+		OK, visible, sound1;
+		OK, visible, sound1;
+		OK, visible, sound1
+	},
+	alertPositionMainScreen
+};
+
+resource 'DITL' (139) {
+	{
+		{118, 326, 138, 404}, Button { enabled, "Update" };
+		{118, 240, 138, 316}, Button { enabled, "Later" };
+		{12, 70, 52, 404}, StaticText { disabled, "^0" };
+		{56, 70, 110, 404}, StaticText { disabled, "^1" }
 	}
 };

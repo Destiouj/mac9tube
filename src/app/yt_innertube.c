@@ -663,7 +663,8 @@ static void yt_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
     yt->pending_done = true;
 }
 
-static bool start_post(YtClient *yt, const char *url, const char *ua, const char *body, size_t body_len)
+static bool start_post(YtClient *yt, const char *url, const char *ua, const char *client_id, const char *client_ver,
+                       const char *body, size_t body_len)
 {
     AuHttpRequest rq;
     au_http_request_init(&rq, url);
@@ -674,6 +675,10 @@ static bool start_post(YtClient *yt, const char *url, const char *ua, const char
     rq.body = au_body_from_bytes(body, body_len, "application/json");
     if (ua && ua[0])
         au_headers_set(&rq.headers, "User-Agent", ua);
+    if (client_id && client_id[0])
+        au_headers_set(&rq.headers, "X-YouTube-Client-Name", client_id);
+    if (client_ver && client_ver[0])
+        au_headers_set(&rq.headers, "X-YouTube-Client-Version", client_ver);
 
     AuHttpCallbacks cb;
     memset(&cb, 0, sizeof cb);
@@ -700,11 +705,11 @@ bool yt_client_search(YtClient *yt, const char *query, YtSearchDoneFn cb, void *
     au_buf_init(&body);
     au_buf_puts(&body, "{\"query\":");
     append_json_escaped(&body, query);
-    au_buf_puts(&body, ",\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250312.01.00\","
+    au_buf_puts(&body, ",\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20260708.00.00\","
                        "\"hl\":\"en\",\"gl\":\"US\"}}}");
 
-    bool ok = start_post(yt, "https://www.youtube.com/youtubei/v1/search?prettyPrint=false", "Mozilla/5.0", body.data,
-                         body.len);
+    bool ok = start_post(yt, "https://www.youtube.com/youtubei/v1/search?prettyPrint=false", "Mozilla/5.0", "1",
+                         "2.20260708.00.00", body.data, body.len);
     au_buf_free(&body);
     if (!ok) {
         yt_client_cancel(yt);
@@ -723,17 +728,20 @@ bool yt_client_resolve(YtClient *yt, const char *video_id, YtPlayerDoneFn cb, vo
     yt->cb_ctx = ctx;
     snprintf(yt->req_vid, sizeof yt->req_vid, "%s", video_id);
 
+    /* IOS_PRODUCER returns direct H.264 (avc1) + M4A (mp4a) URLs without
+     * PO-token 403 enforcement past 1 MB. */
     char body[512];
     int n = snprintf(body, sizeof body,
-                     "{\"videoId\":\"%s\",\"context\":{\"client\":{\"clientName\":\"IOS\","
-                     "\"clientVersion\":\"20.10.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\","
+                     "{\"videoId\":\"%s\",\"context\":{\"client\":{\"clientName\":\"IOS_PRODUCER\","
+                     "\"clientVersion\":\"0.147.945\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\","
                      "\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}}}",
                      video_id);
     if (n <= 0 || (size_t)n >= sizeof body) {
         yt_client_cancel(yt);
         return false;
     }
-    if (!start_post(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_IOS_UA, body, (size_t)n)) {
+    if (!start_post(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_IOS_UA, "92", "0.147.945",
+                    body, (size_t)n)) {
         yt_client_cancel(yt);
         return false;
     }

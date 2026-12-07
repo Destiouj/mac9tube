@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define YT_IOS_UA "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+#define YT_IOS_UA "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 #define YT_MAX_RESULTS 20
 
 typedef struct YtSearchItem {
