@@ -42,8 +42,10 @@ resource 'MENU' (129) {
 	{
 		"Focus Search / URL", noIcon, "L", noMark, plain;
 		"Save Movie As...", noIcon, "S", noMark, plain;
+		"Toggle Fullscreen", noIcon, "F", noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Stop Playback", noIcon, ".", noMark, plain;
+		"Preferences...", noIcon, ",", noMark, plain;
 		"Check for Updates...", noIcon, "U", noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Quit", noIcon, "Q", noMark, plain
@@ -59,6 +61,18 @@ resource 'MENU' (130) {
 		"Clear", noIcon, noKey, noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Select All", noIcon, "A", noMark, plain
+	}
+};
+
+/* 131: Video resolution popup menu in Preferences */
+resource 'MENU' (131) {
+	131, textMenuProc, allEnabled, enabled, "Resolution",
+	{
+		"144p (Fastest / G3)", noIcon, noKey, noMark, plain;
+		"240p (Balanced)", noIcon, noKey, noMark, plain;
+		"360p (Sharp / G4)", noIcon, noKey, noMark, plain;
+		"480p (High)", noIcon, noKey, noMark, plain;
+		"720p (HD)", noIcon, noKey, noMark, plain
 	}
 };
 

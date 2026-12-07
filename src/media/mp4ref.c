@@ -1,6 +1,7 @@
 /* Portable MP4 box scanner and QuickTime 6 reference movie (.mov) rewriter.
  * See mp4ref.h. */
 #include "mp4ref.h"
+#include "AVCReorder.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -130,6 +131,19 @@ static void append_sample_dur(AuMp4MoovScan *s, uint32_t dur)
     s->total_dur += (uint64_t)dur;
 }
 
+static void append_sample_ctts(AuMp4MoovScan *s, uint32_t cto)
+{
+    if (s->ctts_runs.len >= 8) {
+        uint8_t *last = (uint8_t *)s->ctts_runs.data + s->ctts_runs.len - 8;
+        if (rd32(last + 4) == cto) {
+            wr32(last, rd32(last) + 1u);
+            return;
+        }
+    }
+    append_u32_be(&s->ctts_runs, 1u);
+    append_u32_be(&s->ctts_runs, cto);
+}
+
 /* Inspects an init 'moov' box: returns true if fragmented DASH (contains 'mvex'
  * and a track whose 'stsz' has 0 samples), capturing track_id, trex defaults,
  * and mvhd/mdhd timescales. */
@@ -142,7 +156,7 @@ static bool dash_detect_init_moov(AuMp4MoovScan *s)
         return false;
 
     bool has_mvex = false;
-    uint32_t trex_tids[8], trex_durs[8], trex_szs[8];
+    uint32_t trex_tids[8], trex_durs[8], trex_szs[8], trex_flgs[8];
     int n_trex = 0;
     uint32_t mvhd_ts = 1000u;
     uint32_t empty_tid = 0, empty_mdhd_ts = 48000u;
@@ -168,6 +182,7 @@ static bool dash_detect_init_moov(AuMp4MoovScan *s)
                     trex_tids[n_trex] = rd32(b + mo + th + 4);
                     trex_durs[n_trex] = rd32(b + mo + th + 12);
                     trex_szs[n_trex] = rd32(b + mo + th + 16);
+                    trex_flgs[n_trex] = rd32(b + mo + th + 20);
                     n_trex++;
                 }
                 mo += tn;
@@ -234,10 +249,12 @@ static bool dash_detect_init_moov(AuMp4MoovScan *s)
     s->dash_track_id = empty_tid;
     s->dash_trex_dur = 0;
     s->dash_trex_size = 0;
+    s->dash_trex_flags = 0;
     for (int k = 0; k < n_trex; k++) {
         if (trex_tids[k] == empty_tid) {
             s->dash_trex_dur = trex_durs[k];
             s->dash_trex_size = trex_szs[k];
+            s->dash_trex_flags = trex_flgs[k];
             break;
         }
     }
@@ -268,6 +285,7 @@ static bool dash_parse_moof(AuMp4MoovScan *s)
         uint64_t base_off = s->frag_pos;
         uint32_t def_dur = s->dash_trex_dur;
         uint32_t def_sz = s->dash_trex_size;
+        uint32_t def_flags = s->dash_trex_flags;
         uint64_t running_off = s->frag_pos;
 
         /* First pass inside traf: find tfhd */
@@ -298,6 +316,10 @@ static bool dash_parse_moof(AuMp4MoovScan *s)
                     def_sz = rd32(b + p);
                     p += 4;
                 }
+                if ((flags & 0x000020u) && p + 4 <= pend) {
+                    def_flags = rd32(b + p);
+                    p += 4;
+                }
                 running_off = base_off;
             }
             to += tn;
@@ -317,6 +339,7 @@ static bool dash_parse_moof(AuMp4MoovScan *s)
             if (is_type(b + to + 4, "trun") && tn - th >= 8) {
                 size_t p = to + th;
                 size_t pend = to + tn;
+                uint8_t trun_ver = b[p];
                 uint32_t flags = rd32(b + p) & 0xFFFFFFu;
                 uint32_t cnt = rd32(b + p + 4);
                 p += 8;
@@ -327,8 +350,13 @@ static bool dash_parse_moof(AuMp4MoovScan *s)
                     has_doff = true;
                     p += 4;
                 }
-                if ((flags & 0x000004u) && p + 4 <= pend)
+                uint32_t first_flags = def_flags;
+                bool has_first_flags = false;
+                if ((flags & 0x000004u) && p + 4 <= pend) {
+                    first_flags = rd32(b + p);
+                    has_first_flags = true;
                     p += 4;
+                }
 
                 uint64_t chunk_off = has_doff ? (uint64_t)((int64_t)base_off + data_off) : running_off;
                 if (cnt > 0 && chunk_off <= 0xFFFFFFFFu && s->sample_count + cnt <= AU_MP4_MAX_SAMPLES) {
@@ -337,6 +365,8 @@ static bool dash_parse_moof(AuMp4MoovScan *s)
                     for (uint32_t k = 0; k < cnt; k++) {
                         uint32_t dur = def_dur;
                         uint32_t sz = def_sz;
+                        uint32_t sflags = (k == 0 && has_first_flags) ? first_flags : def_flags;
+                        uint32_t cto = 0;
                         if (flags & 0x000100u) {
                             if (p + 4 > pend)
                                 break;
@@ -352,13 +382,26 @@ static bool dash_parse_moof(AuMp4MoovScan *s)
                         if (flags & 0x000400u) {
                             if (p + 4 > pend)
                                 break;
+                            sflags = rd32(b + p);
                             p += 4;
                         }
                         if (flags & 0x000800u) {
                             if (p + 4 > pend)
                                 break;
+                            cto = rd32(b + p);
                             p += 4;
                         }
+                        if (sflags & 0x00010000u) {
+                            s->has_non_sync = true;
+                        } else {
+                            append_u32_be(&s->sync_samples, s->sample_count + actual_cnt + 1u);
+                        }
+                        if (cto != 0) {
+                            s->has_ctts = true;
+                            if (trun_ver == 1 && (int32_t)cto < 0)
+                                s->ctts_signed = true;
+                        }
+                        append_sample_ctts(s, cto);
                         append_u32_be(&s->sample_sizes, sz);
                         append_sample_dur(s, dur);
                         bytes_in_run += sz;
@@ -430,6 +473,26 @@ static void emit_stbl_tables(const AuMp4MoovScan *s, AuBuf *out)
     append_u32_be(out, stco_n);
     if (s->chunk_offs.len > 0)
         au_buf_append(out, s->chunk_offs.data, s->chunk_offs.len);
+
+    /* stss (sync / keyframe table — required for H.264 seeking & AVCReorder) */
+    if (s->has_non_sync && s->sync_samples.len > 0) {
+        uint32_t stss_n = (uint32_t)(s->sync_samples.len / 4u);
+        append_u32_be(out, 16u + stss_n * 4u);
+        au_buf_append(out, "stss", 4);
+        append_u32_be(out, 0);
+        append_u32_be(out, stss_n);
+        au_buf_append(out, s->sync_samples.data, s->sync_samples.len);
+    }
+
+    /* ctts (composition time offsets — required for H.264 B-frames & AVCReorder) */
+    if (s->has_ctts && s->ctts_runs.len > 0) {
+        uint32_t ctts_n = (uint32_t)(s->ctts_runs.len / 8u);
+        append_u32_be(out, 16u + ctts_n * 8u);
+        au_buf_append(out, "ctts", 4);
+        append_u32_be(out, s->ctts_signed ? 0x01000000u : 0u);
+        append_u32_be(out, ctts_n);
+        au_buf_append(out, s->ctts_runs.data, s->ctts_runs.len);
+    }
 }
 
 /* Rebuilds the DASH init 'moov' into a standard flattened QuickTime 'moov' by
@@ -492,7 +555,7 @@ static bool dash_finalize_moov(AuMp4MoovScan *s)
             continue;
         if (f->in_stbl && f->target_trak &&
             (is_type(t, "stts") || is_type(t, "stsc") || is_type(t, "stsz") || is_type(t, "stco") ||
-             is_type(t, "co64")))
+             is_type(t, "co64") || is_type(t, "stss") || is_type(t, "ctts") || is_type(t, "sdtp")))
             continue;
 
         size_t sz_at = out.len;
@@ -1127,6 +1190,8 @@ void au_mp4_scan_free(AuMp4MoovScan *s)
     au_buf_free(&s->chunk_counts);
     au_buf_free(&s->sample_sizes);
     au_buf_free(&s->stts_runs);
+    au_buf_free(&s->ctts_runs);
+    au_buf_free(&s->sync_samples);
     memset(s, 0, sizeof *s);
 }
 
@@ -2115,6 +2180,36 @@ static void patch_tkhd(uint8_t *trak, size_t trak_len, uint32_t new_id, uint32_t
             wr32(tk + 40, (uint32_t)(d & 0xFFFFFFFFu));
         }
     }
+    /* Rescale edts/elst segment_duration (which is in mvhd timescale) when merging tracks. */
+    if (src_mvhd_ts != dst_mvhd_ts && src_mvhd_ts > 0) {
+        size_t eoff = 0, elen = 0;
+        if (find_child_box(trak, h, n, "edts", &eoff, &elen)) {
+            size_t eh = 0, en = 0;
+            if (box_at(trak, eoff, eoff + elen, &eh, &en)) {
+                size_t loff = 0, llen = 0;
+                if (find_child_box(trak, eoff + eh, eoff + en, "elst", &loff, &llen) && llen >= 16) {
+                    uint8_t *el = trak + loff;
+                    uint8_t ev = el[8];
+                    uint32_t cnt = rd32(el + 12);
+                    size_t p = 16;
+                    for (uint32_t i = 0; i < cnt; i++) {
+                        if (ev == 0 && p + 12 <= llen) {
+                            uint64_t sd = ((uint64_t)rd32(el + p) * (uint64_t)dst_mvhd_ts) / (uint64_t)src_mvhd_ts;
+                            wr32(el + p, sd > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)sd);
+                            p += 12;
+                        } else if (ev == 1 && p + 20 <= llen) {
+                            uint64_t sd = (rd64(el + p) * (uint64_t)dst_mvhd_ts) / (uint64_t)src_mvhd_ts;
+                            wr32(el + p, (uint32_t)(sd >> 32));
+                            wr32(el + p + 4, (uint32_t)(sd & 0xFFFFFFFFu));
+                            p += 20;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 uint8_t *au_mp4_merge_two_moovs(const uint8_t *primary_moov, size_t primary_len, const uint8_t *secondary_moov,
@@ -2173,6 +2268,44 @@ uint8_t *au_mp4_merge_two_moovs(const uint8_t *primary_moov, size_t primary_len,
 
     *out_len = total;
     return out;
+}
+
+static void *avcr_alloc_cb(unsigned long size, void *ref)
+{
+    (void)ref;
+    return au_alloc((size_t)size);
+}
+
+static void avcr_free_cb(void *blk, void *ref)
+{
+    (void)ref;
+    au_free(blk);
+}
+
+uint8_t *au_mp4_apply_avc_reorder(const uint8_t *moov, size_t moov_len, size_t *out_len)
+{
+    if (!moov || moov_len < 16 || !out_len)
+        return NULL;
+    AVCR_Input in;
+    memset(&in, 0, sizeof in);
+    in.moov = moov;
+    in.moovSize = (unsigned long)moov_len;
+    in.moovFileOffset = 0;
+    in.fileSize = 0xFFFFFFFFUL;
+    in.inPlace = 0;
+    in.alloc = avcr_alloc_cb;
+    in.dispose = avcr_free_cb;
+
+    AVCR_Output out;
+    memset(&out, 0, sizeof out);
+    int rc = AVCR_Rewrite(&in, &out);
+    if (rc == AVCR_OK && out.moov && out.moovSize >= 16) {
+        *out_len = (size_t)out.moovSize;
+        return out.moov;
+    }
+    if (out.moov)
+        au_free(out.moov);
+    return NULL;
 }
 
 static bool has_ci_suffix(const char *s, const char *sfx)

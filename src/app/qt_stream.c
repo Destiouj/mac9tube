@@ -1,4 +1,6 @@
-/* QuickTime 6 HTTPS DASH M4A / H.264+AAC self-contained .mov player for Mac9Tube. */
+/* QuickTime 6 HTTPS DASH M4A / H.264+AAC self-contained .mov player for Mac9Tube.
+ * Includes H.264 Classic B-frame reordering (AVCReorder), aspect-ratio-preserving
+ * display geometry, and optional fullscreen playback window. */
 #include "qt_stream.h"
 
 #include "core/core.h"
@@ -14,6 +16,7 @@ typedef void *QtMC;
 typedef SInt32 QtCompResult;
 
 enum {
+    kPlainDBoxProc = 2,
     kQtNewMovieActive = 1 << 0,
     kQtMovieInDataForkResID = -1,
     kQtMcTopLeftMovie = 1 << 0,
@@ -153,19 +156,23 @@ bool qt_stream_available(void) { return QT.ok; }
 
 #define QT_CHUNK_BYTES (512u * 1024u)
 #define QT_MAX_AUDIO_BYTES (24u * 1024u * 1024u)
-#define QT_MAX_VIDEO_BYTES (48u * 1024u * 1024u)
+#define QT_MAX_VIDEO_BYTES (64u * 1024u * 1024u)
 
 typedef enum { ST_IDLE = 0, ST_FETCH_AUDIO, ST_FETCH_VIDEO, ST_PLAYING, ST_ERROR } StreamState;
 
 struct QtStream {
     WindowPtr win;
+    WindowPtr fs_win; /* non-NULL while in fullscreen video window */
     AuNet *net;
     StreamState state;
     Rect rect;
     Rect mc_rect;
 
     bool want_video;
+    bool want_fullscreen;
     bool two_track;
+    int vid_width;
+    int vid_height;
     char *audio_url;
     uint64_t audio_expected;
     char *video_url;
@@ -208,6 +215,8 @@ struct QtStream {
     bool mc_visible;
 };
 
+static WindowPtr active_qt_win(const QtStream *q) { return q->fs_win ? q->fs_win : q->win; }
+
 static void inval_rect(QtStream *q)
 {
     if (!q || !q->win)
@@ -238,6 +247,19 @@ static void close_tmp(QtStream *q, bool delete_file)
     q->total_mdat_written = 0;
 }
 
+static void close_fs_win(QtStream *q)
+{
+    if (!q || !q->fs_win)
+        return;
+    WindowPtr w = q->fs_win;
+    q->fs_win = NULL;
+    DisposeWindow(w);
+    if (q->win) {
+        SelectWindow(q->win);
+        inval_rect(q);
+    }
+}
+
 static void set_error(QtStream *q, const char *msg)
 {
     if (q->xfer) {
@@ -248,6 +270,7 @@ static void set_error(QtStream *q, const char *msg)
     au_free(q->audio_self_moov);
     q->audio_self_moov = NULL;
     q->audio_self_moov_len = 0;
+    close_fs_win(q);
     close_tmp(q, true);
     q->pending_next_chunk = false;
     q->pending_track_done = false;
@@ -317,7 +340,6 @@ static void cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *r)
         return;
     }
     if (q->expect_range && r->status == 200) {
-        /* Server ignored Range: restart current track from byte 0. */
         q->no_range = true;
         q->expect_range = false;
         if (r->content_length > 0)
@@ -464,22 +486,163 @@ static void start_track_chunk(QtStream *q)
         set_error(q, "Could not start HTTPS media download");
 }
 
-static void compute_mc_rect(QtStream *q)
+/* Computes exact aspect-ratio-preserving MovieController rect inside container. */
+static Rect compute_fitted_mc_rect(const QtStream *q, const Rect *container)
 {
-    q->mc_rect = q->rect;
+    Rect out = *container;
     if (!q->want_video) {
-        /* Compact centered QuickTime audio controller bar (24 px tall). */
-        short h = (short)(q->rect.bottom - q->rect.top);
+        short h = (short)(container->bottom - container->top);
         short bar_h = 24;
         if (h > bar_h + 4) {
-            short top = (short)(q->rect.bottom - bar_h - 6);
-            q->mc_rect.left = (short)(q->rect.left + 8);
-            q->mc_rect.right = (short)(q->rect.right - 8);
-            q->mc_rect.top = top;
-            q->mc_rect.bottom = (short)(top + bar_h);
+            short top = (short)(container->bottom - bar_h - 6);
+            out.left = (short)(container->left + 8);
+            out.right = (short)(container->right - 8);
+            out.top = top;
+            out.bottom = (short)(top + bar_h);
         }
+        return out;
+    }
+
+    long vw = q->vid_width > 0 ? q->vid_width : 16;
+    long vh = q->vid_height > 0 ? q->vid_height : 9;
+    short ctrl_h = 16; /* QuickTime 6 MovieController bar height */
+    short pad = q->fs_win ? 8 : 2;
+    short avail_w = (short)((container->right - container->left) - pad * 2);
+    short avail_h = (short)((container->bottom - container->top) - pad * 2 - ctrl_h);
+    if (avail_w < 64)
+        avail_w = 64;
+    if (avail_h < 48)
+        avail_h = 48;
+
+    /* Preserve exact DAR: fit (vw, vh) inside (avail_w, avail_h) without distortion. */
+    long fit_w = avail_w;
+    long fit_h = (fit_w * vh) / vw;
+    if (fit_h > avail_h) {
+        fit_h = avail_h;
+        fit_w = (fit_h * vw) / vh;
+    }
+    if (fit_w < 64)
+        fit_w = 64;
+    if (fit_h < 36)
+        fit_h = 36;
+
+    short total_h = (short)(fit_h + ctrl_h);
+    short cx = (short)((container->left + container->right - fit_w) / 2);
+    short cy = (short)((container->top + container->bottom - total_h) / 2);
+    out.left = cx;
+    out.top = cy;
+    out.right = (short)(cx + fit_w);
+    out.bottom = (short)(cy + total_h);
+    return out;
+}
+
+static void draw_fs_win(QtStream *q)
+{
+    if (!q || !q->fs_win)
+        return;
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)q->fs_win);
+    Rect bounds;
+    GetWindowPortBounds(q->fs_win, &bounds);
+    RGBColor black = {0, 0, 0};
+    RGBColor hint = {0x7070, 0x7070, 0x7070};
+    RGBBackColor(&black);
+    EraseRect(&bounds);
+    if (q->mc_rect.top > bounds.top + 18) {
+        RGBForeColor(&hint);
+        TextFont(3);
+        TextSize(9);
+        TextFace(0);
+        MoveTo((short)(bounds.left + 10), (short)(bounds.top + 14));
+        DrawString((ConstStr255Param) "\pPress Esc or Cmd+F to exit fullscreen");
+    }
+    if (q->state == ST_PLAYING && q->mc && q->mc_visible)
+        QT.MCDraw(q->mc, q->fs_win);
+    ForeColor(blackColor);
+    BackColor(whiteColor);
+    SetPort(saved);
+}
+
+static bool attach_controller_to_window(QtStream *q, WindowPtr target, bool auto_play)
+{
+    if (!q || !q->movie || !target)
+        return false;
+
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)target);
+
+    if (q->mc) {
+        QT.DisposeMovieController(q->mc);
+        q->mc = NULL;
+    }
+
+    Rect container;
+    if (target == q->fs_win)
+        GetWindowPortBounds(q->fs_win, &container);
+    else
+        container = q->rect;
+
+    q->mc_rect = compute_fitted_mc_rect(q, &container);
+    QT.SetMovieGWorld(q->movie, (CGrafPtr)target, NULL);
+    QtMC mc = QT.NewMovieController(q->movie, &q->mc_rect, kQtMcTopLeftMovie | kQtMcScaleMovieToFit);
+    if (!mc) {
+        SetPort(saved);
+        return false;
+    }
+
+    q->mc = mc;
+    q->mc_visible = true;
+    QT.MCSetControllerBoundsRect(q->mc, &q->mc_rect);
+    QT.MCSetVisible(q->mc, true);
+    if (auto_play && QT.MCDoAction)
+        QT.MCDoAction(q->mc, kQtMcActionPlay, (void *)0x00010000L);
+    if (target == q->fs_win)
+        draw_fs_win(q);
+    else
+        QT.MCDraw(q->mc, target);
+    SetPort(saved);
+    return true;
+}
+
+void qt_stream_set_fullscreen(QtStream *q, bool on)
+{
+    if (!q || !q->want_video || q->state != ST_PLAYING || !q->movie)
+        return;
+    bool cur = (q->fs_win != NULL);
+    if (on == cur)
+        return;
+
+    if (on) {
+        Rect sr = qd.screenBits.bounds;
+        Rect fr = {(short)(sr.top + 20), sr.left, sr.bottom, sr.right};
+        WindowPtr fw = NewCWindow(NULL, &fr, (ConstStr255Param) "\pMac9Tube Fullscreen", true, kPlainDBoxProc,
+                                  (WindowPtr)-1, false, 0);
+        if (!fw)
+            return;
+        q->fs_win = fw;
+        SelectWindow(fw);
+        if (!attach_controller_to_window(q, fw, false)) {
+            close_fs_win(q);
+            attach_controller_to_window(q, q->win, false);
+        }
+    } else {
+        if (q->mc) {
+            GrafPtr saved;
+            GetPort(&saved);
+            SetPort((GrafPtr)q->fs_win);
+            QT.DisposeMovieController(q->mc);
+            q->mc = NULL;
+            SetPort(saved);
+        }
+        close_fs_win(q);
+        attach_controller_to_window(q, q->win, false);
+        inval_rect(q);
     }
 }
+
+bool qt_stream_is_fullscreen(const QtStream *q) { return q && q->fs_win != NULL; }
 
 static bool finalize_and_open(QtStream *q, const uint8_t *final_moov, size_t final_moov_len)
 {
@@ -541,34 +704,33 @@ static bool finalize_and_open(QtStream *q, const uint8_t *final_moov, size_t fin
         return false;
     }
 
-    GrafPtr saved;
-    GetPort(&saved);
-    SetPort((GrafPtr)q->win);
+    q->movie = movie;
+    q->state = ST_PLAYING;
 
-    QT.SetMovieGWorld(movie, (CGrafPtr)q->win, NULL);
-    compute_mc_rect(q);
-    QtMC mc = QT.NewMovieController(movie, &q->mc_rect, kQtMcTopLeftMovie | kQtMcScaleMovieToFit);
-    if (!mc) {
+    WindowPtr target = q->win;
+    if (q->want_video && q->want_fullscreen) {
+        Rect sr = qd.screenBits.bounds;
+        Rect fr = {(short)(sr.top + 20), sr.left, sr.bottom, sr.right};
+        WindowPtr fw = NewCWindow(NULL, &fr, (ConstStr255Param) "\pMac9Tube Fullscreen", true, kPlainDBoxProc,
+                                  (WindowPtr)-1, false, 0);
+        if (fw) {
+            q->fs_win = fw;
+            SelectWindow(fw);
+            target = fw;
+        }
+    }
+
+    if (!attach_controller_to_window(q, target, true)) {
+        close_fs_win(q);
         QT.DisposeMovie(movie);
-        SetPort(saved);
+        q->movie = NULL;
         set_error(q, "QuickTime could not create MovieController");
         return false;
     }
 
-    q->movie = movie;
-    q->mc = mc;
-    q->mc_visible = true;
-    q->state = ST_PLAYING;
-    QT.MCSetControllerBoundsRect(q->mc, &q->mc_rect);
-    QT.MCSetVisible(q->mc, true);
-    if (QT.MCDoAction)
-        QT.MCDoAction(q->mc, kQtMcActionPlay, (void *)0x00010000L);
-    QT.MCDraw(q->mc, q->win);
-    SetPort(saved);
-
     char msg[128];
     if (q->want_video)
-        snprintf(msg, sizeof msg, "Playing %s H.264 + AAC (%lu KB) — Cmd+S saves .mov",
+        snprintf(msg, sizeof msg, "Playing %s H.264 + AAC (%lu KB) — Cmd+F fullscreen, Cmd+S saves .mov",
                  q->video_label[0] ? q->video_label : "MP4", (unsigned long)(q->total_mdat_written / 1024u));
     else
         snprintf(msg, sizeof msg, "Playing M4A Audio (%lu KB) — Cmd+S saves .mov",
@@ -586,7 +748,6 @@ static void finish_current_track(QtStream *q)
     }
 
     if (q->state == ST_FETCH_AUDIO && q->two_track) {
-        /* Rewrite audio track offsets relative to byte 28, then start video track. */
         size_t a_len = 0;
         uint8_t *a_moov = au_mp4_build_self_mov((const uint8_t *)q->scan.moov.data, q->scan.moov.len,
                                                 AU_MP4_SELF_MOV_HDR_LEN, &a_len, NULL);
@@ -609,7 +770,9 @@ static void finish_current_track(QtStream *q)
         au_mp4_scan_init(&q->scan, 0);
         q->scan.sequential_mode = true;
         q->scan.total_size = q->track_total;
-        set_status(q, "Buffering H.264 video track...");
+        char msg[96];
+        snprintf(msg, sizeof msg, "Buffering %s H.264 video...", q->video_label[0] ? q->video_label : "MP4");
+        set_status(q, msg);
         start_track_chunk(q);
         return;
     }
@@ -618,15 +781,24 @@ static void finish_current_track(QtStream *q)
     if (q->state == ST_FETCH_VIDEO && q->two_track)
         base_off += q->audio_written_bytes;
 
+    AuMp4RefInfo rinfo;
+    memset(&rinfo, 0, sizeof rinfo);
     size_t self_len = 0;
     uint8_t *self_moov = au_mp4_build_self_mov((const uint8_t *)q->scan.moov.data, q->scan.moov.len, base_off,
-                                               &self_len, NULL);
+                                               &self_len, &rinfo);
     au_mp4_scan_free(&q->scan);
     if (!self_moov || self_len < 16) {
         au_free(self_moov);
         set_error(q, "Could not build QuickTime 6 movie index");
         return;
     }
+    if (rinfo.width > 0 && rinfo.height > 0) {
+        q->vid_width = rinfo.width;
+        q->vid_height = rinfo.height;
+    }
+
+    uint8_t *final_moov = self_moov;
+    size_t final_len = self_len;
 
     if (q->state == ST_FETCH_VIDEO && q->two_track && q->audio_self_moov) {
         size_t merged_len = 0;
@@ -641,13 +813,24 @@ static void finish_current_track(QtStream *q)
             set_error(q, "Could not mux H.264 video and AAC audio tracks");
             return;
         }
-        finalize_and_open(q, merged, merged_len);
-        au_free(merged);
-        return;
+        final_moov = merged;
+        final_len = merged_len;
     }
 
-    finalize_and_open(q, self_moov, self_len);
-    au_free(self_moov);
+    /* Apply H.264 Classic B-frame reorder transform ('rdly' + display-ordered stts)
+     * so QuickTime 6 plays H.264 Main/High profile smoothly both live and saved. */
+    if (q->want_video) {
+        size_t reord_len = 0;
+        uint8_t *reord = au_mp4_apply_avc_reorder(final_moov, final_len, &reord_len);
+        if (reord && reord_len >= 16) {
+            au_free(final_moov);
+            final_moov = reord;
+            final_len = reord_len;
+        }
+    }
+
+    finalize_and_open(q, final_moov, final_len);
+    au_free(final_moov);
 }
 
 /* ---- Public API ---- */
@@ -677,10 +860,12 @@ void qt_stream_stop(QtStream *q)
     q->audio_self_moov = NULL;
     q->audio_self_moov_len = 0;
 
+    WindowPtr aw = active_qt_win(q);
     if (q->mc || q->movie) {
         GrafPtr saved;
         GetPort(&saved);
-        SetPort((GrafPtr)q->win);
+        if (aw)
+            SetPort((GrafPtr)aw);
         if (q->movie && QT.StopMovie)
             QT.StopMovie(q->movie);
         if (q->mc) {
@@ -693,11 +878,15 @@ void qt_stream_stop(QtStream *q)
         }
         SetPort(saved);
     }
+    close_fs_win(q);
     close_tmp(q, true);
 
     q->state = ST_IDLE;
     q->want_video = false;
+    q->want_fullscreen = false;
     q->two_track = false;
+    q->vid_width = 0;
+    q->vid_height = 0;
     q->audio_expected = 0;
     q->video_expected = 0;
     q->audio_written_bytes = 0;
@@ -722,7 +911,8 @@ void qt_stream_free(QtStream *q)
     au_free(q);
 }
 
-bool qt_stream_play(QtStream *q, const YtMediaInfo *info, bool want_video, const Rect *player_rect)
+bool qt_stream_play(QtStream *q, const YtMediaInfo *info, bool want_video, int target_res, bool fullscreen,
+                    const Rect *player_rect)
 {
     if (!q || !info || !player_rect)
         return false;
@@ -734,7 +924,15 @@ bool qt_stream_play(QtStream *q, const YtMediaInfo *info, bool want_video, const
         return false;
     }
 
-    bool use_video = want_video && info->video_url && info->video_url[0];
+    const YtVideoFmt *vf = want_video ? yt_media_pick_video(info, target_res) : NULL;
+    const char *vurl = vf ? vf->url : (want_video ? info->video_url : NULL);
+    uint64_t vlen = vf ? vf->len : info->video_len;
+    bool vmuxed = vf ? vf->is_muxed : info->video_is_muxed;
+    const char *vlabel = vf ? vf->label : info->video_label;
+    int vw = vf ? vf->width : 0;
+    int vh = vf ? vf->height : 0;
+
+    bool use_video = want_video && vurl && vurl[0];
     if (!use_video && (!info->audio_url || !info->audio_url[0])) {
         set_error(q, "No playable M4A audio stream found for this video");
         return false;
@@ -746,14 +944,17 @@ bool qt_stream_play(QtStream *q, const YtMediaInfo *info, bool want_video, const
     }
 
     q->want_video = use_video;
-    q->two_track = use_video && !info->video_is_muxed && info->audio_url && info->audio_url[0];
+    q->want_fullscreen = use_video && fullscreen;
+    q->two_track = use_video && !vmuxed && info->audio_url && info->audio_url[0];
+    q->vid_width = vw;
+    q->vid_height = vh;
     if (info->audio_url)
         q->audio_url = au_strndup(info->audio_url, strlen(info->audio_url));
     q->audio_expected = info->audio_len;
-    if (info->video_url)
-        q->video_url = au_strndup(info->video_url, strlen(info->video_url));
-    q->video_expected = info->video_len;
-    snprintf(q->video_label, sizeof q->video_label, "%s", info->video_label);
+    if (vurl)
+        q->video_url = au_strndup(vurl, strlen(vurl));
+    q->video_expected = vlen;
+    snprintf(q->video_label, sizeof q->video_label, "%s", vlabel ? vlabel : "");
 
     q->no_range = false;
     q->track_written = 0;
@@ -782,11 +983,11 @@ void qt_stream_set_rect(QtStream *q, const Rect *player_rect)
     if (!q || !player_rect)
         return;
     q->rect = *player_rect;
-    if (q->state == ST_PLAYING && q->mc) {
+    if (q->state == ST_PLAYING && q->mc && !q->fs_win) {
         GrafPtr saved;
         GetPort(&saved);
         SetPort((GrafPtr)q->win);
-        compute_mc_rect(q);
+        q->mc_rect = compute_fitted_mc_rect(q, &q->rect);
         QT.MCSetControllerBoundsRect(q->mc, &q->mc_rect);
         SetPort(saved);
     }
@@ -817,9 +1018,10 @@ void qt_stream_idle(QtStream *q)
     }
 
     if (q->state == ST_PLAYING && q->mc) {
+        WindowPtr aw = active_qt_win(q);
         GrafPtr saved;
         GetPort(&saved);
-        SetPort((GrafPtr)q->win);
+        SetPort((GrafPtr)aw);
         QT.MCIdle(q->mc);
         if (q->movie && QT.MoviesTask)
             QT.MoviesTask(q->movie, 0);
@@ -836,7 +1038,7 @@ void qt_stream_draw(QtStream *q)
     GetPort(&saved);
     SetPort((GrafPtr)q->win);
 
-    RGBColor bg = {0x1A1A, 0x1A1A, 0x1E1E};
+    RGBColor bg = {0x1414, 0x1414, 0x1818};
     RGBColor br = {0x5555, 0x5555, 0x5A5A};
     RGBColor fg = {0xF0F0, 0xF0F0, 0xF0F0};
     RGBColor acc = {0x3333, 0x7777, 0xCCCC};
@@ -846,9 +1048,20 @@ void qt_stream_draw(QtStream *q)
     RGBForeColor(&br);
     FrameRect(&q->rect);
 
-    if (q->state == ST_PLAYING && q->mc && q->mc_visible) {
+    if (q->state == ST_PLAYING && q->fs_win) {
+        RGBForeColor(&fg);
+        TextFont(3);
+        TextSize(10);
+        TextFace(0);
+        Str255 ps;
+        to_pstr("Playing in Fullscreen — press Esc or Cmd+F to return.", ps);
+        short tw = StringWidth(ps);
+        short cx = (short)((q->rect.left + q->rect.right - tw) / 2);
+        MoveTo(cx < q->rect.left + 10 ? (short)(q->rect.left + 10) : cx,
+               (short)((q->rect.top + q->rect.bottom) / 2));
+        DrawString(ps);
+    } else if (q->state == ST_PLAYING && q->mc && q->mc_visible) {
         if (!q->want_video) {
-            /* Show clean status caption above the QuickTime audio bar. */
             RGBForeColor(&fg);
             TextFont(3);
             TextSize(10);
@@ -904,23 +1117,72 @@ void qt_stream_activate(QtStream *q, bool active)
 {
     if (!q || q->state != ST_PLAYING || !q->mc || !QT.MCActivate)
         return;
+    WindowPtr aw = active_qt_win(q);
     GrafPtr saved;
     GetPort(&saved);
-    SetPort((GrafPtr)q->win);
-    QT.MCActivate(q->mc, q->win, active ? true : false);
+    SetPort((GrafPtr)aw);
+    QT.MCActivate(q->mc, aw, active ? true : false);
     SetPort(saved);
 }
 
 bool qt_stream_event(QtStream *q, const EventRecord *ev)
 {
-    if (!q || q->state != ST_PLAYING || !q->mc || !q->mc_visible || !ev)
+    if (!q || !ev)
         return false;
 
-    GrafPtr saved;
-    GetPort(&saved);
-    SetPort((GrafPtr)q->win);
+    /* Handle fullscreen window events first. */
+    if (q->fs_win) {
+        if (ev->what == updateEvt && (WindowPtr)ev->message == q->fs_win) {
+            BeginUpdate(q->fs_win);
+            draw_fs_win(q);
+            EndUpdate(q->fs_win);
+            return true;
+        }
+        if (ev->what == activateEvt && (WindowPtr)ev->message == q->fs_win) {
+            qt_stream_activate(q, (ev->modifiers & activeFlag) != 0);
+            return true;
+        }
+        if (ev->what == keyDown || ev->what == autoKey) {
+            unsigned char ch = (unsigned char)(ev->message & charCodeMask);
+            if (ch == 0x1B) { /* Esc exits fullscreen */
+                qt_stream_set_fullscreen(q, false);
+                return true;
+            }
+            if ((ev->modifiers & cmdKey) && (ch == 'f' || ch == 'F')) {
+                qt_stream_set_fullscreen(q, false);
+                return true;
+            }
+            if ((ev->modifiers & cmdKey) == 0 && (ch == ' ' || ch == 0x1C || ch == 0x1D || ch == 0x1E || ch == 0x1F)) {
+                GrafPtr saved;
+                GetPort(&saved);
+                SetPort((GrafPtr)q->fs_win);
+                (void)QT.MCIsPlayerEvent(q->mc, ev);
+                SetPort(saved);
+                return true;
+            }
+        }
+        if (ev->what == mouseDown) {
+            WindowPtr hw = NULL;
+            short part = FindWindow(ev->where, &hw);
+            if (hw == q->fs_win && part == inContent) {
+                GrafPtr saved;
+                GetPort(&saved);
+                SetPort((GrafPtr)q->fs_win);
+                if (q->mc)
+                    (void)QT.MCIsPlayerEvent(q->mc, ev);
+                SetPort(saved);
+                return true;
+            }
+        }
+    }
 
-    if (ev->what == mouseDown) {
+    if (q->state != ST_PLAYING || !q->mc || !q->mc_visible)
+        return false;
+
+    if (ev->what == mouseDown && !q->fs_win) {
+        GrafPtr saved;
+        GetPort(&saved);
+        SetPort((GrafPtr)q->win);
         Point pt = ev->where;
         GlobalToLocal(&pt);
         if (!PtInRect(pt, &q->mc_rect)) {
@@ -932,7 +1194,6 @@ bool qt_stream_event(QtStream *q, const EventRecord *ev)
         return true;
     }
 
-    SetPort(saved);
     return false;
 }
 

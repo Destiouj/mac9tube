@@ -49,6 +49,7 @@ typedef struct AuMp4MoovScan {
     uint32_t dash_track_id;
     uint32_t dash_trex_dur;
     uint32_t dash_trex_size;
+    uint32_t dash_trex_flags;
     uint32_t dash_mvhd_ts;
     uint32_t dash_mdhd_ts;
     AuBuf frag;           /* current 'moof' box bytes */
@@ -94,6 +95,11 @@ typedef struct AuMp4MoovScan {
     AuBuf chunk_counts;   /* array of uint32_t sample counts per chunk */
     AuBuf sample_sizes;   /* array of uint32_t per-sample byte sizes */
     AuBuf stts_runs;      /* array of {uint32_t count, uint32_t delta} */
+    AuBuf ctts_runs;      /* array of {uint32_t count, uint32_t offset} */
+    AuBuf sync_samples;   /* array of 1-based uint32_t keyframe indices */
+    bool has_ctts;
+    bool ctts_signed;
+    bool has_non_sync;
     uint32_t sample_count;
     uint64_t total_dur;
 
@@ -147,6 +153,12 @@ uint8_t *au_mp4_build_self_mov(const uint8_t *moov, size_t moov_len, uint64_t md
  * single 2-track QuickTime 6 'moov' box. Returns au_alloc()'d buffer or NULL. */
 uint8_t *au_mp4_merge_two_moovs(const uint8_t *primary_moov, size_t primary_len, const uint8_t *secondary_moov,
                                 size_t secondary_len, size_t *out_len);
+
+/* Runs H.264 Classic's B-frame reorder transform (AVCReorder) on a flattened
+ * QuickTime 6 'moov' so QuickTime 6 + H.264 Classic 1.1 displays B-frames in
+ * smooth presentation order via the 'rdly' atom. Returns a new au_alloc()'d
+ * moov when rewritten, or NULL when unchanged / not applicable. */
+uint8_t *au_mp4_apply_avc_reorder(const uint8_t *moov, size_t moov_len, size_t *out_len);
 
 /* Returns true when mime or url looks like an MP4/MOV video Aura can stream
  * through QuickTime 6. */

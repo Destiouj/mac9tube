@@ -52,8 +52,12 @@ static void test_player_parse(void)
         "\"url\":\"https://rr1.googlevideo.com/audio139\\u0026x=1\"},"
         "{\"itag\":140,\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.2\\\"\",\"contentLength\":\"309288\","
         "\"url\":\"https://rr1.googlevideo.com/audio140\\u0026x=2\"},"
-        "{\"itag\":133,\"mimeType\":\"video/mp4; codecs=\\\"avc1.4D400C\\\"\",\"qualityLabel\":\"240p\","
-        "\"contentLength\":\"433081\",\"url\":\"https://rr1.googlevideo.com/vid133\"}"
+        "{\"itag\":160,\"mimeType\":\"video/mp4; codecs=\\\"avc1.4D400B\\\"\",\"width\":256,\"height\":144,\"qualityLabel\":\"144p\","
+        "\"contentLength\":\"195278\",\"url\":\"https://rr1.googlevideo.com/vid160\"},"
+        "{\"itag\":133,\"mimeType\":\"video/mp4; codecs=\\\"avc1.4D400C\\\"\",\"width\":426,\"height\":240,\"qualityLabel\":\"240p\","
+        "\"contentLength\":\"433081\",\"url\":\"https://rr1.googlevideo.com/vid133\"},"
+        "{\"itag\":134,\"mimeType\":\"video/mp4; codecs=\\\"avc1.4D401E\\\"\",\"width\":640,\"height\":360,\"qualityLabel\":\"360p\","
+        "\"contentLength\":\"839092\",\"url\":\"https://rr1.googlevideo.com/vid134\"}"
         "]}}";
     YtMediaInfo info;
     yt_parse_player_json("jNQXAC9IVRw", sample, strlen(sample), &info);
@@ -65,6 +69,13 @@ static void test_player_parse(void)
     CHECK(info.video_itag == 133);
     CHECK(strcmp(info.video_label, "240p") == 0);
     CHECK(!info.video_is_muxed);
+    CHECK(info.video_fmt_count == 3);
+    const YtVideoFmt *v144 = yt_media_pick_video(&info, 144);
+    const YtVideoFmt *v360 = yt_media_pick_video(&info, 360);
+    const YtVideoFmt *v720 = yt_media_pick_video(&info, 720);
+    CHECK(v144 && v144->itag == 160 && v144->height == 144);
+    CHECK(v360 && v360->itag == 134 && v360->height == 360);
+    CHECK(v720 && v720->itag == 134 && v720->height == 360); /* falls back to highest <= 720 */
     yt_media_info_free(&info);
 }
 

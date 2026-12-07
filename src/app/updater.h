@@ -31,7 +31,7 @@ bool updater_parse_redirect_tag(const char *final_url, UpRelease *out);
 #ifdef MAC9TUBE_MACOS9
 #include <Multiverse.h>
 
-void updater_init(AuNet *net, bool *running_flag, void (*status_cb)(const char *msg));
+void updater_init(AuNet *net, bool *running_flag, bool auto_check, void (*status_cb)(const char *msg));
 void updater_shutdown(void);
 void updater_check_now(void);
 void updater_idle(void);

@@ -74,7 +74,48 @@ void yt_media_info_free(YtMediaInfo *info)
         return;
     au_free(info->audio_url);
     au_free(info->video_url);
+    for (int i = 0; i < info->video_fmt_count && i < YT_MAX_VID_FORMATS; i++)
+        au_free(info->video_fmts[i].url);
     memset(info, 0, sizeof *info);
+}
+
+const YtVideoFmt *yt_media_pick_video(const YtMediaInfo *info, int target_height)
+{
+    if (!info || info->video_fmt_count <= 0)
+        return NULL;
+    if (target_height <= 0)
+        target_height = 240;
+
+    /* 1. Exact match (prefer muxed if equal height). */
+    const YtVideoFmt *exact = NULL;
+    for (int i = 0; i < info->video_fmt_count; i++) {
+        const YtVideoFmt *f = &info->video_fmts[i];
+        if (f->height == target_height && (!exact || f->is_muxed))
+            exact = f;
+    }
+    if (exact)
+        return exact;
+
+    /* 2. Highest resolution <= target_height. */
+    const YtVideoFmt *below = NULL;
+    for (int i = 0; i < info->video_fmt_count; i++) {
+        const YtVideoFmt *f = &info->video_fmts[i];
+        if (f->height > 0 && f->height <= target_height) {
+            if (!below || f->height > below->height)
+                below = f;
+        }
+    }
+    if (below)
+        return below;
+
+    /* 3. Lowest resolution > target_height. */
+    const YtVideoFmt *above = &info->video_fmts[0];
+    for (int i = 1; i < info->video_fmt_count; i++) {
+        const YtVideoFmt *f = &info->video_fmts[i];
+        if (f->height > 0 && (above->height <= 0 || f->height < above->height))
+            above = f;
+    }
+    return above;
 }
 
 /* ---- Compact JSON scanner helpers ---- */
@@ -414,6 +455,66 @@ static int video_rank(int itag, const char *mime)
     return 0;
 }
 
+static int itag_default_height(int itag)
+{
+    switch (itag) {
+    case 160: return 144;
+    case 133: return 240;
+    case 134:
+    case 18:  return 360;
+    case 135: return 480;
+    case 136: return 720;
+    case 137: return 1080;
+    default:  return 0;
+    }
+}
+
+static bool is_h264_mp4(int itag, const char *mime)
+{
+    if (itag == 18 || itag == 160 || itag == 133 || itag == 134 || itag == 135 || itag == 136)
+        return true;
+    return mime && strstr(mime, "video/mp4") && strstr(mime, "avc1");
+}
+
+static void record_video_fmt(YtMediaInfo *out, int itag, int width, int height, const char *label, uint64_t clen,
+                             bool is_muxed, const char *url, size_t url_len)
+{
+    if (height <= 0)
+        height = itag_default_height(itag);
+    if (height <= 0 || height > 720)
+        return; /* cap at 720p for Classic Mac OS 9 */
+    for (int i = 0; i < out->video_fmt_count; i++) {
+        if (out->video_fmts[i].height == height) {
+            /* Prefer muxed itag 18 or smaller bitrate/duplicate replacement */
+            if (is_muxed && !out->video_fmts[i].is_muxed) {
+                au_free(out->video_fmts[i].url);
+                out->video_fmts[i].url = au_strndup(url, url_len);
+                out->video_fmts[i].len = clen;
+                out->video_fmts[i].itag = itag;
+                out->video_fmts[i].width = width;
+                out->video_fmts[i].is_muxed = true;
+                snprintf(out->video_fmts[i].label, sizeof out->video_fmts[i].label, "%s",
+                         label[0] ? label : "360p");
+            }
+            return;
+        }
+    }
+    if (out->video_fmt_count >= YT_MAX_VID_FORMATS)
+        return;
+    YtVideoFmt *vf = &out->video_fmts[out->video_fmt_count++];
+    memset(vf, 0, sizeof *vf);
+    vf->url = au_strndup(url, url_len);
+    vf->len = clen;
+    vf->itag = itag;
+    vf->width = width;
+    vf->height = height;
+    vf->is_muxed = is_muxed;
+    if (label && label[0])
+        snprintf(vf->label, sizeof vf->label, "%s", label);
+    else
+        snprintf(vf->label, sizeof vf->label, "%dp", height);
+}
+
 static void scan_formats_array(const char *json, size_t arr_start, size_t arr_end, bool is_muxed_array,
                                int *best_audio_rank, int *best_video_rank, YtMediaInfo *out)
 {
@@ -434,7 +535,7 @@ static void scan_formats_array(const char *json, size_t arr_start, size_t arr_en
             break;
 
         size_t vs = 0, ve = 0;
-        int itag = 0;
+        int itag = 0, width = 0, height = 0;
         char mime[96] = {0};
         char qlabel[24] = {0};
         uint64_t clen = 0;
@@ -443,6 +544,10 @@ static void scan_formats_array(const char *json, size_t arr_start, size_t arr_en
 
         if (json_obj_get(json, pos, oend, "itag", &vs, &ve))
             itag = (int)parse_u64_val(json, vs, ve);
+        if (json_obj_get(json, pos, oend, "width", &vs, &ve))
+            width = (int)parse_u64_val(json, vs, ve);
+        if (json_obj_get(json, pos, oend, "height", &vs, &ve))
+            height = (int)parse_u64_val(json, vs, ve);
         if (json_obj_get(json, pos, oend, "mimeType", &vs, &ve))
             read_json_str_copy(json, vs, ve, mime, sizeof mime);
         if (json_obj_get(json, pos, oend, "qualityLabel", &vs, &ve))
@@ -460,6 +565,10 @@ static void scan_formats_array(const char *json, size_t arr_start, size_t arr_en
                 out->audio_url = au_strndup(urlb.data, urlb.len);
                 out->audio_len = clen;
                 out->audio_itag = itag;
+            }
+            if (is_h264_mp4(itag, mime)) {
+                bool muxed = is_muxed_array || (itag == 18);
+                record_video_fmt(out, itag, width, height, qlabel, clen, muxed, urlb.data, urlb.len);
             }
             int vr = video_rank(itag, mime);
             if (vr > *best_video_rank) {

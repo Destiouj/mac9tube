@@ -771,7 +771,7 @@ static void apply_and_relaunch(void)
 
 /* ---- Public API ---- */
 
-void updater_init(AuNet *net, bool *running_flag, void (*status_cb)(const char *msg))
+void updater_init(AuNet *net, bool *running_flag, bool auto_check, void (*status_cb)(const char *msg))
 {
     memset(&U, 0, sizeof U);
     U.net = net;
@@ -788,8 +788,8 @@ void updater_init(AuNet *net, bool *running_flag, void (*status_cb)(const char *
         }
     }
 
-    /* Quiet startup check against GitHub HTTPS Releases. */
-    if (U.net)
+    /* Quiet startup check against GitHub HTTPS Releases when enabled in Preferences. */
+    if (U.net && auto_check)
         start_api_check(true);
 }
 

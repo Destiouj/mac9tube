@@ -13,6 +13,7 @@
 #include "platform/macos9/entropy.h"
 #include "platform/macos9/net_ot.h"
 
+#include "prefs.h"
 #include "qt_stream.h"
 #include "updater.h"
 #include "version.h"
@@ -38,9 +39,11 @@ enum {
 
     kFileFocus = 1,
     kFileSave = 2,
-    kFileStop = 4,
-    kFileUpdate = 5,
-    kFileQuit = 7,
+    kFileFullscreen = 3,
+    kFileStop = 5,
+    kFilePrefs = 6,
+    kFileUpdate = 7,
+    kFileQuit = 9,
 
     kEditCut = 1,
     kEditCopy = 2,
@@ -67,9 +70,13 @@ typedef struct App {
     ControlHandle ctl_go;
     ControlHandle ctl_radio_audio;
     ControlHandle ctl_radio_video;
+    ControlHandle ctl_prefs;
     ControlHandle ctl_stop;
     ControlHandle ctl_save;
     ControlHandle ctl_scroll;
+
+    /* Preferences */
+    Mac9Prefs prefs;
 
     /* Layout rects (window-local) */
     Rect list_rect;
@@ -169,6 +176,10 @@ static void sync_buttons(void)
             EnableItem(fm, kFileSave);
         else
             DisableItem(fm, kFileSave);
+        if (can_save && g_app.want_video)
+            EnableItem(fm, kFileFullscreen);
+        else
+            DisableItem(fm, kFileFullscreen);
         if (busy)
             EnableItem(fm, kFileStop);
         else
@@ -206,16 +217,19 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
     snprintf(g_app.now_title, sizeof g_app.now_title, "%s", info->title);
     snprintf(g_app.now_author, sizeof g_app.now_author, "%s", info->author);
 
+    const YtVideoFmt *vf = g_app.want_video ? yt_media_pick_video(info, g_app.prefs.video_res) : NULL;
     char msg[160];
-    if (g_app.want_video && info->video_url) {
-        snprintf(msg, sizeof msg, "Streaming %s (%s) — %s", info->video_label[0] ? info->video_label : "MP4",
-                 info->author[0] ? info->author : "YouTube", info->title);
+    if (g_app.want_video && (vf || info->video_url)) {
+        const char *lbl = (vf && vf->label[0]) ? vf->label : (info->video_label[0] ? info->video_label : "MP4");
+        snprintf(msg, sizeof msg, "Streaming %s (%s) — %s", lbl, info->author[0] ? info->author : "YouTube",
+                 info->title);
     } else {
         snprintf(msg, sizeof msg, "Streaming M4A (%s) — %s", info->author[0] ? info->author : "YouTube", info->title);
     }
     set_banner(msg);
 
-    qt_stream_play(g_app.qt, info, g_app.want_video, &g_app.player_rect);
+    qt_stream_play(g_app.qt, info, g_app.want_video, g_app.prefs.video_res, g_app.prefs.play_fullscreen,
+                   &g_app.player_rect);
     yt_media_info_free(info);
     sync_buttons();
 }
@@ -502,6 +516,16 @@ static void draw_window(void)
 
 /* ---- Events ---- */
 
+static void on_prefs_changed(void)
+{
+    char msg[128];
+    snprintf(msg, sizeof msg, "Preferences saved: Video %dp, Fullscreen %s.", g_app.prefs.video_res,
+             g_app.prefs.play_fullscreen ? "ON" : "OFF");
+    set_banner(msg);
+    if (qt_stream_is_playing(g_app.qt) && g_app.want_video)
+        qt_stream_set_fullscreen(g_app.qt, g_app.prefs.play_fullscreen);
+}
+
 static void handle_menu(long choice)
 {
     short menu = (short)((choice >> 16) & 0xFFFF);
@@ -530,8 +554,14 @@ static void handle_menu(long choice)
         case kFileSave:
             qt_stream_save_mov(g_app.qt, g_app.now_title);
             break;
+        case kFileFullscreen:
+            qt_stream_set_fullscreen(g_app.qt, !qt_stream_is_fullscreen(g_app.qt));
+            break;
         case kFileStop:
             do_stop();
+            break;
+        case kFilePrefs:
+            prefs_win_open(&g_app.prefs, on_prefs_changed);
             break;
         case kFileUpdate:
             updater_check_now();
@@ -641,6 +671,8 @@ static void handle_mouse_down(EventRecord *ev)
                     g_app.want_video = true;
                     SetControlValue(g_app.ctl_radio_audio, 0);
                     SetControlValue(g_app.ctl_radio_video, 1);
+                } else if (ctl == g_app.ctl_prefs) {
+                    prefs_win_open(&g_app.prefs, on_prefs_changed);
                 } else if (ctl == g_app.ctl_stop) {
                     do_stop();
                 } else if (ctl == g_app.ctl_save) {
@@ -726,9 +758,13 @@ static bool init_window(void)
     g_app.ctl_radio_audio =
         NewControl(g_app.win, &r_aud, (ConstStr255Param) "\pAudio (M4A)", true, 1, 0, 1, kAuControlRadioButtonProc, 0);
 
-    Rect r_vid = {60, 158, 78, 340};
+    Rect r_vid = {60, 152, 78, 326};
     g_app.ctl_radio_video = NewControl(g_app.win, &r_vid, (ConstStr255Param) "\pVideo (MP4 + Audio)", true, 0, 0, 1,
                                        kAuControlRadioButtonProc, 0);
+
+    Rect r_prefs = {58, 344, 79, 420};
+    g_app.ctl_prefs =
+        NewControl(g_app.win, &r_prefs, (ConstStr255Param) "\pPrefs...", true, 0, 0, 0, kAuControlPushButtonProc, 0);
 
     Rect r_stop = {58, 428, 79, 514};
     g_app.ctl_stop =
@@ -794,13 +830,14 @@ int main(void)
         DrawMenuBar();
     }
 
+    prefs_load(&g_app.prefs);
     qt_stream_init();
     init_network();
     if (!init_window())
         return 1;
 
     g_app.qt = qt_stream_new(g_app.win, g_app.net);
-    updater_init(g_app.net, &g_app.running, set_banner);
+    updater_init(g_app.net, &g_app.running, g_app.prefs.check_updates, set_banner);
     if (!qt_stream_available())
         set_banner("Warning: QuickTime 6 was not detected on this Mac.");
     else if (!g_app.banner_msg[0])
@@ -817,7 +854,8 @@ int main(void)
         if (WaitNextEvent(everyEvent, &ev, hot ? 1L : 8L, NULL)) {
             if (g_app.entropy)
                 au_mac_entropy_event(g_app.entropy, &ev);
-            if (!updater_handle_event(&ev)) {
+            if (!updater_handle_event(&ev) && !prefs_win_handle_event(&ev) &&
+                !(qt_stream_is_fullscreen(g_app.qt) && qt_stream_event(g_app.qt, &ev))) {
                 switch (ev.what) {
                 case mouseDown:
                     handle_mouse_down(&ev);
@@ -862,11 +900,12 @@ int main(void)
         if (g_app.qt)
             qt_stream_idle(g_app.qt);
         updater_idle();
-        if (g_app.win && g_app.active)
+        if (g_app.win && g_app.active && !prefs_win_is_open() && !qt_stream_is_fullscreen(g_app.qt))
             IdleControls(g_app.win);
         sync_buttons();
     }
 
+    prefs_win_close();
     updater_shutdown();
     qt_stream_free(g_app.qt);
     yt_client_free(g_app.yt);

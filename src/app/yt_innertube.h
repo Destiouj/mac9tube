@@ -12,6 +12,17 @@
 
 #define YT_IOS_UA "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 #define YT_MAX_RESULTS 20
+#define YT_MAX_VID_FORMATS 6
+
+typedef struct YtVideoFmt {
+    char *url;
+    uint64_t len;
+    int itag;
+    int width;
+    int height;
+    char label[24];
+    bool is_muxed;
+} YtVideoFmt;
 
 typedef struct YtSearchItem {
     char video_id[16];
@@ -40,13 +51,21 @@ typedef struct YtMediaInfo {
     uint64_t audio_len;
     int audio_itag;
 
-    /* Best direct H.264 MP4 video stream (itag 133 240p / 134 360p / 160 144p / 18 muxed) */
+    /* Best direct H.264 MP4 video stream (default 240p pick) */
     char *video_url;
     uint64_t video_len;
     int video_itag;
     char video_label[24];
     bool video_is_muxed;
+
+    /* All available direct H.264 MP4 video streams for resolution picker */
+    YtVideoFmt video_fmts[YT_MAX_VID_FORMATS];
+    int video_fmt_count;
 } YtMediaInfo;
+
+/* Selects the best H.264 video stream matching target_height (e.g. 144, 240,
+ * 360, 480, 720), falling back to the nearest lower then nearest higher res. */
+const YtVideoFmt *yt_media_pick_video(const YtMediaInfo *info, int target_height);
 
 typedef struct YtClient YtClient;
 
