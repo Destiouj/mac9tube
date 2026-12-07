@@ -730,11 +730,10 @@ static bool finalize_and_open(QtStream *q, const uint8_t *final_moov, size_t fin
 
     char msg[128];
     if (q->want_video)
-        snprintf(msg, sizeof msg, "Playing %s H.264 + AAC (%lu KB) — Cmd+F fullscreen, Cmd+S saves .mov",
-                 q->video_label[0] ? q->video_label : "MP4", (unsigned long)(q->total_mdat_written / 1024u));
-    else
-        snprintf(msg, sizeof msg, "Playing M4A Audio (%lu KB) — Cmd+S saves .mov",
+        snprintf(msg, sizeof msg, "Playing %s (%lu KB)", q->video_label[0] ? q->video_label : "MP4",
                  (unsigned long)(q->total_mdat_written / 1024u));
+    else
+        snprintf(msg, sizeof msg, "Playing M4A (%lu KB)", (unsigned long)(q->total_mdat_written / 1024u));
     set_status(q, msg);
     return true;
 }
@@ -1077,7 +1076,7 @@ void qt_stream_draw(QtStream *q)
         TextFont(3);
         TextSize(10);
         TextFace(0);
-        const char *msg = q->status_msg[0] ? q->status_msg : "Ready — Search YouTube or paste a URL above.";
+        const char *msg = q->status_msg[0] ? q->status_msg : "Ready.";
         Str255 ps;
         to_pstr(msg, ps);
         short tw = StringWidth(ps);

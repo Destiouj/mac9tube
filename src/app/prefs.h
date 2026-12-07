@@ -6,9 +6,10 @@
 #include <stdbool.h>
 
 typedef struct Mac9Prefs {
+    bool default_video;   /* false = Audio (M4A), true = Video (MP4) */
     int video_res;        /* 144, 240, 360, 480, or 720 */
-    bool play_fullscreen; /* open video in fullscreen window by default */
-    bool check_updates;   /* auto-check GitHub Releases on launch */
+    bool play_fullscreen; /* open video in fullscreen window */
+    bool check_updates;   /* check GitHub Releases on launch */
 } Mac9Prefs;
 
 void prefs_defaults(Mac9Prefs *p);

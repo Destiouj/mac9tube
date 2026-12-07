@@ -504,8 +504,7 @@ static void draw_window(void)
     /* Banner / Now Playing line */
     TextFace(0);
     MoveTo(14, 310);
-    draw_truncated(g_app.banner_msg[0] ? g_app.banner_msg : "Mac9Tube ready (TLS 1.3 + QuickTime 6).", 14, 310,
-                   kWinW - 28);
+    draw_truncated(g_app.banner_msg[0] ? g_app.banner_msg : "Ready.", 14, 310, kWinW - 28);
 
     UpdateControls(g_app.win, g_app.win->visRgn);
     draw_results_list();
@@ -518,9 +517,15 @@ static void draw_window(void)
 
 static void on_prefs_changed(void)
 {
-    char msg[128];
-    snprintf(msg, sizeof msg, "Preferences saved: Video %dp, Fullscreen %s.", g_app.prefs.video_res,
-             g_app.prefs.play_fullscreen ? "ON" : "OFF");
+    g_app.want_video = g_app.prefs.default_video;
+    if (g_app.ctl_radio_audio)
+        SetControlValue(g_app.ctl_radio_audio, g_app.want_video ? 0 : 1);
+    if (g_app.ctl_radio_video)
+        SetControlValue(g_app.ctl_radio_video, g_app.want_video ? 1 : 0);
+
+    char msg[96];
+    snprintf(msg, sizeof msg, "%s %dp%s", g_app.want_video ? "Video" : "Audio", g_app.prefs.video_res,
+             g_app.prefs.play_fullscreen ? " (Fullscreen)" : "");
     set_banner(msg);
     if (qt_stream_is_playing(g_app.qt) && g_app.want_video)
         qt_stream_set_fullscreen(g_app.qt, g_app.prefs.play_fullscreen);
@@ -837,11 +842,16 @@ int main(void)
         return 1;
 
     g_app.qt = qt_stream_new(g_app.win, g_app.net);
+    g_app.want_video = g_app.prefs.default_video;
+    if (g_app.ctl_radio_audio)
+        SetControlValue(g_app.ctl_radio_audio, g_app.want_video ? 0 : 1);
+    if (g_app.ctl_radio_video)
+        SetControlValue(g_app.ctl_radio_video, g_app.want_video ? 1 : 0);
     updater_init(g_app.net, &g_app.running, g_app.prefs.check_updates, set_banner);
     if (!qt_stream_available())
-        set_banner("Warning: QuickTime 6 was not detected on this Mac.");
+        set_banner("QuickTime 6 not found.");
     else if (!g_app.banner_msg[0])
-        set_banner("Ready — Search YouTube or paste a YouTube URL (M4A Audio or MP4 Video).");
+        set_banner("Ready.");
     sync_buttons();
 
     g_app.running = true;

@@ -68,11 +68,11 @@ resource 'MENU' (130) {
 resource 'MENU' (131) {
 	131, textMenuProc, allEnabled, enabled, "Resolution",
 	{
-		"144p (Fastest / G3)", noIcon, noKey, noMark, plain;
-		"240p (Balanced)", noIcon, noKey, noMark, plain;
-		"360p (Sharp / G4)", noIcon, noKey, noMark, plain;
-		"480p (High)", noIcon, noKey, noMark, plain;
-		"720p (HD)", noIcon, noKey, noMark, plain
+		"144p", noIcon, noKey, noMark, plain;
+		"240p", noIcon, noKey, noMark, plain;
+		"360p", noIcon, noKey, noMark, plain;
+		"480p", noIcon, noKey, noMark, plain;
+		"720p", noIcon, noKey, noMark, plain
 	}
 };
 
@@ -153,9 +153,8 @@ resource 'DITL' (138) {
 		{112, 316, 132, 384}, Button { enabled, "OK" };
 		{14, 72, 34, 384}, StaticText { disabled, "Mac9Tube ^0" };
 		{38, 72, 104, 384}, StaticText { disabled,
-			"Standalone YouTube M4A & MP4 streamer for PowerPC Mac OS 9.\r"
-			"Native TLS 1.3 + Innertube + QuickTime 6 DASH rewriter.\r"
-			"No proxy or external server required." }
+			"YouTube audio and video for Mac OS 9.\r"
+			"Plays M4A and MP4 in QuickTime 6." }
 	}
 };
 

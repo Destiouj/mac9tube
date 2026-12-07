@@ -9,8 +9,8 @@
 
 enum {
     kResMenuID = 131,
-    kPrefsW = 380,
-    kPrefsH = 182
+    kPrefsW = 340,
+    kPrefsH = 200
 };
 
 static const int kResTable[5] = {144, 240, 360, 480, 720};
@@ -35,6 +35,7 @@ void prefs_defaults(Mac9Prefs *p)
 {
     if (!p)
         return;
+    p->default_video = false;
     p->video_res = 240;
     p->play_fullscreen = false;
     p->check_updates = true;
@@ -72,7 +73,9 @@ void prefs_load(Mac9Prefs *p)
         char *nl = strpbrk(line, "\r\n");
         if (nl)
             *nl = 0;
-        if (strncmp(line, "video_res=", 10) == 0) {
+        if (strncmp(line, "default_video=", 14) == 0) {
+            p->default_video = atoi(line + 14) != 0;
+        } else if (strncmp(line, "video_res=", 10) == 0) {
             int r = atoi(line + 10);
             if (r == 144 || r == 240 || r == 360 || r == 480 || r == 720)
                 p->video_res = r;
@@ -101,8 +104,8 @@ void prefs_save(const Mac9Prefs *p)
     if (FSpOpenDF(&spec, fsRdWrPerm, &ref) != noErr)
         return;
     char buf[256];
-    int n = snprintf(buf, sizeof buf, "video_res=%d\rplay_fullscreen=%d\rcheck_updates=%d\r", p->video_res,
-                     p->play_fullscreen ? 1 : 0, p->check_updates ? 1 : 0);
+    int n = snprintf(buf, sizeof buf, "default_video=%d\rvideo_res=%d\rplay_fullscreen=%d\rcheck_updates=%d\r",
+                     p->default_video ? 1 : 0, p->video_res, p->play_fullscreen ? 1 : 0, p->check_updates ? 1 : 0);
     if (n > 0) {
         long cnt = (long)n;
         SetFPos(ref, fsFromStart, 0);
@@ -118,6 +121,7 @@ void prefs_save(const Mac9Prefs *p)
 static struct {
     WindowPtr win;
     ControlHandle root;
+    ControlHandle chk_vid;
     ControlHandle pop_res;
     ControlHandle chk_fs;
     ControlHandle chk_upd;
@@ -141,6 +145,7 @@ void prefs_win_close(void)
 static void save_and_close(void)
 {
     if (PW.prefs) {
+        PW.prefs->default_video = GetControlValue(PW.chk_vid) != 0;
         PW.prefs->video_res = menu_item_to_res(GetControlValue(PW.pop_res));
         PW.prefs->play_fullscreen = GetControlValue(PW.chk_fs) != 0;
         PW.prefs->check_updates = GetControlValue(PW.chk_upd) != 0;
@@ -168,7 +173,7 @@ void prefs_win_open(Mac9Prefs *prefs, void (*on_changed)(void))
         top = 44;
     Rect wr = {top, left, (short)(top + kPrefsH), (short)(left + kPrefsW)};
 
-    PW.win = NewCWindow(NULL, &wr, (ConstStr255Param) "\pMac9Tube Preferences", true, noGrowDocProc, (WindowPtr)-1,
+    PW.win = NewCWindow(NULL, &wr, (ConstStr255Param) "\pPreferences", true, noGrowDocProc, (WindowPtr)-1,
                         true, 0);
     if (!PW.win)
         return;
@@ -179,22 +184,26 @@ void prefs_win_open(Mac9Prefs *prefs, void (*on_changed)(void))
     SetThemeWindowBackground(PW.win, kAuThemeBrushDialogBackgroundActive, true);
     CreateRootControl(PW.win, &PW.root);
 
-    /* Popup button: initial value=0 (title style), min=menu ID (131), max=title width (126 px).
-     * Afterward SetControlMaximum sets item count and SetControlValue selects the active item. */
-    Rect r_res = {18, 18, 40, kPrefsW - 18};
-    PW.pop_res = NewControl(PW.win, &r_res, (ConstStr255Param) "\pVideo Resolution:", true, 0, kResMenuID, 126,
+    Rect r_vid = {16, 18, 36, kPrefsW - 18};
+    PW.chk_vid = NewControl(PW.win, &r_vid, (ConstStr255Param) "\pPlay video (MP4)", true,
+                            (prefs && prefs->default_video) ? 1 : 0, 0, 1, kAuControlCheckBoxAutoToggleProc, 0);
+    EmbedControl(PW.chk_vid, PW.root);
+
+    /* Popup button: initial value=0 (title style), min=menu ID (131), max=title width (92 px). */
+    Rect r_res = {44, 18, 66, kPrefsW - 18};
+    PW.pop_res = NewControl(PW.win, &r_res, (ConstStr255Param) "\pResolution:", true, 0, kResMenuID, 92,
                             kAuControlPopupButtonProc, 0);
     EmbedControl(PW.pop_res, PW.root);
     SetControlMaximum(PW.pop_res, 5);
     SetControlValue(PW.pop_res, (short)res_to_menu_item(prefs ? prefs->video_res : 240));
 
-    Rect r_fs = {56, 18, 76, kPrefsW - 18};
-    PW.chk_fs = NewControl(PW.win, &r_fs, (ConstStr255Param) "\pPlay video in fullscreen window", true,
+    Rect r_fs = {78, 18, 98, kPrefsW - 18};
+    PW.chk_fs = NewControl(PW.win, &r_fs, (ConstStr255Param) "\pFullscreen video", true,
                            (prefs && prefs->play_fullscreen) ? 1 : 0, 0, 1, kAuControlCheckBoxAutoToggleProc, 0);
     EmbedControl(PW.chk_fs, PW.root);
 
-    Rect r_upd = {84, 18, 104, kPrefsW - 18};
-    PW.chk_upd = NewControl(PW.win, &r_upd, (ConstStr255Param) "\pCheck GitHub Releases on launch", true,
+    Rect r_upd = {106, 18, 126, kPrefsW - 18};
+    PW.chk_upd = NewControl(PW.win, &r_upd, (ConstStr255Param) "\pCheck for updates on launch", true,
                             (!prefs || prefs->check_updates) ? 1 : 0, 0, 1, kAuControlCheckBoxAutoToggleProc, 0);
     EmbedControl(PW.chk_upd, PW.root);
 
