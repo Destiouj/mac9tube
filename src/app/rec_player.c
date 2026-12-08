@@ -43,7 +43,6 @@ struct RecPlayer {
     bool paused;
     bool finished;
     bool finished_reported;
-    int32_t scrub_preview_ms;
     uint16_t volume;
 
     /* Streams & demuxers */
@@ -361,7 +360,7 @@ static void draw_ctrl_bar(RecPlayer *p)
     }
 
     /* Position & duration labels */
-    uint32_t pos_ms = (p->scrub_preview_ms >= 0) ? (uint32_t)p->scrub_preview_ms : rec_player_position_ms(p);
+    uint32_t pos_ms = rec_player_position_ms(p);
     uint32_t dur_ms = rec_player_duration_ms(p);
     if (dur_ms > 0 && pos_ms > dur_ms)
         pos_ms = dur_ms;
@@ -930,7 +929,6 @@ RecPlayer *rec_player_new(WindowPtr win, AuNet *net)
     RecPlayer *p = au_calloc(sizeof *p);
     p->win = win;
     p->net = net;
-    p->scrub_preview_ms = -1;
     p->volume = 256;
     return p;
 }
@@ -1114,20 +1112,17 @@ void rec_player_seek_ms(RecPlayer *p, uint32_t target_ms)
             actual_ms = p->v_demux.sidx_segs[seg].start_ms;
             stream_buf_seek(p->v_sb, p->v_demux.sidx_segs[seg].offset);
         }
-        if (p->adec) {
-            StreamBuf *asb = p->a_sb ? p->a_sb : p->v_sb;
-            Mp4Demux *adm = p->a_sb ? &p->a_demux : &p->v_demux;
-            if (asb && adm->fragmented && adm->sidx_count > 0) {
-                int seg = mp4_demux_find_sidx_at_ms(adm, p->vdec ? actual_ms : target_ms);
-                if (seg < 0)
-                    seg = 0;
-                p->a_seg = seg;
-                p->a_idx = 0;
-                p->a_moof_ready = false;
-                p->a_eof = false;
-                actual_ms = adm->sidx_segs[seg].start_ms;
-                stream_buf_seek(asb, adm->sidx_segs[seg].offset);
-            }
+        if (p->adec && p->a_sb && p->a_demux.fragmented && p->a_demux.sidx_count > 0) {
+            int seg = mp4_demux_find_sidx_at_ms(&p->a_demux, actual_ms);
+            if (seg < 0)
+                seg = 0;
+            p->a_seg = seg;
+            p->a_idx = 0;
+            p->a_moof_ready = false;
+            p->a_eof = false;
+            if (!p->vdec)
+                actual_ms = p->a_demux.sidx_segs[seg].start_ms;
+            stream_buf_seek(p->a_sb, p->a_demux.sidx_segs[seg].offset);
         }
     }
 
@@ -1311,7 +1306,6 @@ bool rec_player_event(RecPlayer *p, const EventRecord *ev)
                 if (rel > w)
                     rel = w;
                 uint32_t target = (uint32_t)(((uint64_t)rel * (uint64_t)dur) / (uint64_t)w);
-                uint32_t last_preview = UINT32_MAX;
                 while (StillDown()) {
                     Point mp;
                     GetMouse(&mp);
@@ -1321,13 +1315,7 @@ bool rec_player_event(RecPlayer *p, const EventRecord *ev)
                     if (rel > w)
                         rel = w;
                     target = (uint32_t)(((uint64_t)rel * (uint64_t)dur) / (uint64_t)w);
-                    if (target != last_preview) {
-                        last_preview = target;
-                        p->scrub_preview_ms = (int32_t)target;
-                        draw_ctrl_bar(p);
-                    }
                 }
-                p->scrub_preview_ms = -1;
                 SetPort(sv2);
                 rec_player_seek_ms(p, target);
             }
