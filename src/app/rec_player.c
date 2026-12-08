@@ -1289,15 +1289,18 @@ bool rec_player_event(RecPlayer *p, const EventRecord *ev)
             rec_player_set_volume(p, (uint16_t)(p->volume + 32 > 256 ? 256 : p->volume + 32));
             return true;
         }
-        if (PtInRect(pt, &p->r_scrub) && p->state == PS_PLAYING) {
+        Rect scrub_hit = {(short)(p->r_bar.top + 2), (short)(p->r_scrub.left - 2), (short)(p->r_bar.bottom - 2),
+                          (short)(p->r_scrub.right + 2)};
+        if (PtInRect(pt, &scrub_hit) && p->state == PS_PLAYING) {
             uint32_t dur = rec_player_duration_ms(p);
-            short w = (short)(p->r_scrub.right - p->r_scrub.left);
+            short track_left = (short)(p->r_scrub.left + 1);
+            short w = (short)(p->r_scrub.right - p->r_scrub.left - 2);
             if (dur > 0 && w > 0) {
                 /* Live scrub while mouse held */
                 GrafPtr sv2;
                 GetPort(&sv2);
                 SetPort((GrafPtr)aw);
-                long rel = pt.h - p->r_scrub.left;
+                long rel = pt.h - track_left;
                 if (rel < 0)
                     rel = 0;
                 if (rel > w)
@@ -1306,7 +1309,7 @@ bool rec_player_event(RecPlayer *p, const EventRecord *ev)
                 while (StillDown()) {
                     Point mp;
                     GetMouse(&mp);
-                    rel = mp.h - p->r_scrub.left;
+                    rel = mp.h - track_left;
                     if (rel < 0)
                         rel = 0;
                     if (rel > w)

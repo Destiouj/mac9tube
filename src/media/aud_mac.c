@@ -392,15 +392,17 @@ void aud_mac_set_paused(AudMac *am, bool paused)
 {
     if (!am || am->paused == paused)
         return;
-    am->paused = paused;
+    if (paused) {
+        uint32_t cur_ms = aud_mac_clock_ms(am);
+        aud_mac_flush(am, cur_ms);
+        am->paused = true;
+    } else {
+        am->paused = false;
 #ifdef RECORDILLA_MACOS9
-    if (am->chan) {
-        RecSndCommand cmd = {(uint16_t)(paused ? kRecPauseCmd : kRecResumeCmd), 0, 0};
-        SND.SndDoImmediate(am->chan, &cmd);
-    }
-    if (!paused)
         am->last_tick_sync = TickCount();
 #endif
+        aud_mac_idle(am);
+    }
 }
 
 bool aud_mac_is_paused(const AudMac *am) { return am && am->paused; }
