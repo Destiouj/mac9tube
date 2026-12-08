@@ -947,6 +947,28 @@ uint32_t mp4_track_find_keyframe(const Mp4Track *tr, uint32_t target_ms)
     return idx;
 }
 
+uint32_t mp4_track_find_nearest_keyframe(const Mp4Track *tr, uint32_t target_ms)
+{
+    if (!tr || !tr->samples || tr->sample_count == 0)
+        return 0;
+    uint32_t idx = mp4_track_find_sample_at_ms(tr, target_ms);
+    uint32_t prev = idx;
+    while (prev > 0 && !tr->samples[prev].is_key)
+        prev--;
+    uint32_t next = idx;
+    while (next + 1 < tr->sample_count && !tr->samples[next].is_key)
+        next++;
+    if (tr->samples[next].is_key) {
+        uint32_t d_prev = (target_ms >= tr->samples[prev].pts_ms) ? (target_ms - tr->samples[prev].pts_ms)
+                                                                  : (tr->samples[prev].pts_ms - target_ms);
+        uint32_t d_next = (tr->samples[next].pts_ms >= target_ms) ? (tr->samples[next].pts_ms - target_ms)
+                                                                  : (target_ms - tr->samples[next].pts_ms);
+        if (d_next < d_prev)
+            return next;
+    }
+    return prev;
+}
+
 int mp4_demux_find_sidx_at_ms(const Mp4Demux *d, uint32_t target_ms)
 {
     if (!d || !d->sidx_segs || d->sidx_count == 0)
@@ -960,4 +982,20 @@ int mp4_demux_find_sidx_at_ms(const Mp4Demux *d, uint32_t target_ms)
             hi = mid - 1;
     }
     return (int)lo;
+}
+
+int mp4_demux_find_nearest_sidx(const Mp4Demux *d, uint32_t target_ms)
+{
+    int seg = mp4_demux_find_sidx_at_ms(d, target_ms);
+    if (seg < 0)
+        return -1;
+    if ((uint32_t)(seg + 1) < d->sidx_count) {
+        uint32_t d_cur = (target_ms >= d->sidx_segs[seg].start_ms) ? (target_ms - d->sidx_segs[seg].start_ms)
+                                                                   : (d->sidx_segs[seg].start_ms - target_ms);
+        uint32_t d_nxt = (d->sidx_segs[seg + 1].start_ms >= target_ms) ? (d->sidx_segs[seg + 1].start_ms - target_ms)
+                                                                       : (target_ms - d->sidx_segs[seg + 1].start_ms);
+        if (d_nxt < d_cur)
+            return seg + 1;
+    }
+    return seg;
 }

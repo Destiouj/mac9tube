@@ -98,7 +98,9 @@ bool mp4_demux_parse_moof(Mp4Demux *d, bool for_video, const uint8_t *seg_buf, s
 
 /* Binary-search seek helpers. */
 uint32_t mp4_track_find_keyframe(const Mp4Track *tr, uint32_t target_ms);
+uint32_t mp4_track_find_nearest_keyframe(const Mp4Track *tr, uint32_t target_ms);
 uint32_t mp4_track_find_sample_at_ms(const Mp4Track *tr, uint32_t target_ms);
 int mp4_demux_find_sidx_at_ms(const Mp4Demux *d, uint32_t target_ms);
+int mp4_demux_find_nearest_sidx(const Mp4Demux *d, uint32_t target_ms);
 
 #endif
