@@ -17,6 +17,7 @@
 #include "prefs.h"
 #include "qt_stream.h"
 #include "rec_ipc.h"
+#include "rec_player.h"
 #include "updater.h"
 #include "version.h"
 #include "yt_innertube.h"
@@ -114,6 +115,7 @@ typedef struct App {
     char banner_msg[160];
 
     QtStream *qt;
+    RecPlayer *rec;
 } App;
 
 static App g_app;
@@ -167,7 +169,7 @@ static void sync_menus(void)
     if (!g_app.win)
         return;
     bool can_save = qt_stream_can_save(g_app.qt);
-    bool busy = yt_client_busy(g_app.yt) || qt_stream_is_busy(g_app.qt);
+    bool busy = yt_client_busy(g_app.yt) || qt_stream_is_busy(g_app.qt) || rec_player_is_busy(g_app.rec);
     bool has_prev = (g_app.playing_idx > 0 && g_app.playing_idx < g_app.results.count);
     bool has_next = (g_app.playing_idx >= 0 && g_app.playing_idx + 1 < g_app.results.count);
 
@@ -193,7 +195,7 @@ static void sync_menus(void)
             EnableItem(fm, kFileNext);
         else
             DisableItem(fm, kFileNext);
-        if (qt_stream_is_playing(g_app.qt) && g_app.want_video)
+        if ((qt_stream_is_playing(g_app.qt) || rec_player_is_playing(g_app.rec)) && g_app.want_video)
             EnableItem(fm, kFileFullscreen);
         else
             DisableItem(fm, kFileFullscreen);
@@ -264,14 +266,29 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
 
     const YtVideoFmt *vf = g_app.want_video ? yt_media_pick_video(info, g_app.prefs.video_res) : NULL;
     char msg[160];
-    if (g_app.prefs.use_recordilla &&
-        rec_ipc_play(info, g_app.want_video, g_app.prefs.video_res, g_app.prefs.play_fullscreen)) {
-        const char *lbl =
-            (g_app.want_video && (vf || info->video_url))
-                ? ((vf && vf->label[0]) ? vf->label : (info->video_label[0] ? info->video_label : "MP4"))
-                : "AAC";
-        snprintf(msg, sizeof msg, "Playing in Recordilla (%s) - %s", lbl, info->title);
+    if (g_app.prefs.use_recordilla && g_app.rec) {
+        RecStreamSpec spec;
+        memset(&spec, 0, sizeof spec);
+        if (g_app.want_video && (vf || info->video_url)) {
+            const char *lbl = (vf && vf->label[0]) ? vf->label : (info->video_label[0] ? info->video_label : "MP4");
+            bool muxed = vf ? vf->is_muxed : info->video_is_muxed;
+            spec.primary_url = vf ? vf->url : info->video_url;
+            spec.primary_len = vf ? vf->content_len : info->video_len;
+            spec.audio_url = (!muxed && info->audio_url) ? info->audio_url : NULL;
+            spec.audio_len = spec.audio_url ? info->audio_len : 0;
+            spec.want_video = true;
+            snprintf(msg, sizeof msg, "Playing %s - %s", lbl, info->title);
+        } else {
+            spec.primary_url = info->audio_url;
+            spec.primary_len = info->audio_len;
+            spec.want_video = false;
+            snprintf(msg, sizeof msg, "Playing M4A - %s", info->title);
+        }
+        spec.user_agent = info->stream_ua;
+        spec.title = info->title;
+        spec.fullscreen = g_app.prefs.play_fullscreen;
         set_banner(msg);
+        rec_player_play_stream(g_app.rec, &spec, &g_app.player_rect);
         yt_media_info_free(info);
         sync_menus();
         return;
@@ -343,6 +360,7 @@ static void start_resolve_video(const char *vid, const char *hint_title, int idx
         return;
     }
     qt_stream_stop(g_app.qt);
+    rec_player_stop(g_app.rec);
     g_app.playing_idx = idx;
     if (hint_title && hint_title[0])
         snprintf(g_app.now_title, sizeof g_app.now_title, "%s", hint_title);
@@ -423,6 +441,7 @@ static void do_stop(void)
 {
     yt_client_cancel(g_app.yt);
     qt_stream_stop(g_app.qt);
+    rec_player_stop(g_app.rec);
     set_banner("Stopped.");
     rec_ipc_stop();
     sync_menus();
@@ -592,7 +611,12 @@ static void draw_window(void)
 
     UpdateControls(g_app.win, g_app.win->visRgn);
     draw_results_list();
-    qt_stream_draw(g_app.qt);
+    if (qt_stream_is_busy(g_app.qt))
+        qt_stream_draw(g_app.qt);
+    else if (g_app.rec && (rec_player_is_busy(g_app.rec) || g_app.prefs.use_recordilla))
+        rec_player_draw(g_app.rec);
+    else
+        qt_stream_draw(g_app.qt);
 
     SetPort(saved);
 }
@@ -608,7 +632,9 @@ static void on_prefs_changed(void)
     snprintf(msg, sizeof msg, "%s %dp%s", g_app.want_video ? "Video" : "Audio", g_app.prefs.video_res,
              g_app.prefs.play_fullscreen ? " (Fullscreen)" : "");
     set_banner(msg);
-    if (qt_stream_is_playing(g_app.qt) && g_app.want_video)
+    if (rec_player_is_playing(g_app.rec) && g_app.want_video)
+        rec_player_set_fullscreen(g_app.rec, g_app.prefs.play_fullscreen);
+    else if (qt_stream_is_playing(g_app.qt) && g_app.want_video)
         qt_stream_set_fullscreen(g_app.qt, g_app.prefs.play_fullscreen);
 }
 
@@ -652,7 +678,10 @@ static void handle_menu(long choice)
                 play_track_at(g_app.playing_idx + 1);
             break;
         case kFileFullscreen:
-            qt_stream_set_fullscreen(g_app.qt, !qt_stream_is_fullscreen(g_app.qt));
+            if (rec_player_is_busy(g_app.rec))
+                rec_player_set_fullscreen(g_app.rec, !rec_player_is_fullscreen(g_app.rec));
+            else
+                qt_stream_set_fullscreen(g_app.qt, !qt_stream_is_fullscreen(g_app.qt));
             break;
         case kFilePrefs:
             prefs_win_open(&g_app.prefs, on_prefs_changed);
@@ -772,6 +801,8 @@ static void handle_mouse_down(EventRecord *ev)
     if (part != inContent)
         return;
 
+    if (rec_player_event(g_app.rec, ev))
+        return;
     if (qt_stream_event(g_app.qt, ev))
         return;
 
@@ -832,6 +863,25 @@ static void handle_key_down(const EventRecord *ev)
         sync_menus();
         handle_menu(MenuKey((short)ch));
         return;
+    }
+    if (rec_player_is_busy(g_app.rec)) {
+        ControlHandle foc = NULL;
+        GetKeyboardFocus(g_app.win, &foc);
+        if (foc != g_app.ctl_edit) {
+            if (ch == ' ') {
+                rec_player_toggle_pause(g_app.rec);
+                return;
+            }
+            if (ch == 0x1C) {
+                uint32_t cur = rec_player_position_ms(g_app.rec);
+                rec_player_seek_ms(g_app.rec, cur > 10000u ? cur - 10000u : 0);
+                return;
+            }
+            if (ch == 0x1D) {
+                rec_player_seek_ms(g_app.rec, rec_player_position_ms(g_app.rec) + 10000u);
+                return;
+            }
+        }
     }
     if (ch == '\r' || ch == 0x03) {
         trigger_go();
@@ -935,14 +985,17 @@ int main(void)
 
     prefs_load(&g_app.prefs);
     qt_stream_init();
+    rec_player_global_init();
     init_network();
     if (!init_window())
         return 1;
 
     g_app.qt = qt_stream_new(g_app.win, g_app.net, g_app.proxy);
+    g_app.rec = rec_player_new(g_app.win, g_app.net);
+    rec_player_set_rect(g_app.rec, &g_app.player_rect);
     g_app.want_video = g_app.prefs.default_video;
     updater_init(g_app.net, &g_app.running, g_app.prefs.check_updates, set_banner);
-    if (!qt_stream_available())
+    if (!g_app.prefs.use_recordilla && !qt_stream_available())
         set_banner("QuickTime 6 not found.");
     else if (!g_app.banner_msg[0])
         set_banner("Ready.");
@@ -953,18 +1006,23 @@ int main(void)
     unsigned long last_ctrl_tick = 0;
 
     while (g_app.running) {
-        bool playing = qt_stream_is_playing(g_app.qt);
+        bool rec_playing = rec_player_is_playing(g_app.rec);
+        bool rec_busy = rec_player_is_busy(g_app.rec);
+        bool rec_vid = rec_player_is_video_active(g_app.rec);
+        bool rec_need_net = rec_player_needs_net(g_app.rec);
+        bool playing = qt_stream_is_playing(g_app.qt) || rec_playing;
         bool prebuf = qt_stream_is_prebuffering(g_app.qt);
         bool dl = qt_stream_is_downloading(g_app.qt);
         bool proxy_miss = local_proxy_needs_net(g_app.proxy);
-        bool urgent_net = dl || prebuf || yt_client_busy(g_app.yt) || updater_busy() || proxy_miss;
-        bool hot = urgent_net || playing || local_proxy_busy(g_app.proxy) ||
+        bool urgent_net = dl || prebuf || yt_client_busy(g_app.yt) || updater_busy() || proxy_miss || rec_need_net;
+        bool hot = urgent_net || playing || rec_busy || local_proxy_busy(g_app.proxy) ||
                    (g_app.net && au_net_active(g_app.net) > 0);
         EventRecord ev;
         if (WaitNextEvent(everyEvent, &ev, (urgent_net || playing) ? 0L : (hot ? 1L : 8L), NULL)) {
             if (g_app.entropy)
                 au_mac_entropy_event(g_app.entropy, &ev);
             if (!updater_handle_event(&ev) && !prefs_win_handle_event(&ev) &&
+                !(rec_player_is_fullscreen(g_app.rec) && rec_player_event(g_app.rec, &ev)) &&
                 !(qt_stream_is_fullscreen(g_app.qt) && qt_stream_event(g_app.qt, &ev))) {
                 switch (ev.what) {
                 case mouseDown:
@@ -999,6 +1057,13 @@ int main(void)
             }
         }
 
+        if (g_app.rec) {
+            rec_player_idle(g_app.rec);
+            if (rec_player_consume_finished(g_app.rec) && g_app.prefs.auto_next && g_app.playing_idx >= 0 &&
+                g_app.playing_idx + 1 < g_app.results.count) {
+                play_track_at(g_app.playing_idx + 1);
+            }
+        }
         if (g_app.qt) {
             qt_stream_idle(g_app.qt);
             if (qt_stream_consume_finished(g_app.qt) && g_app.prefs.auto_next && g_app.playing_idx >= 0 &&
@@ -1018,8 +1083,9 @@ int main(void)
         if (g_app.entropy)
             au_mac_entropy_idle(g_app.entropy);
         if (g_app.net) {
-            if (playing && g_app.want_video && !prebuf && !dl && !yt_client_busy(g_app.yt) && !updater_busy()) {
-                if (proxy_miss)
+            if ((playing && g_app.want_video && !prebuf && !dl && !yt_client_busy(g_app.yt) && !updater_busy()) ||
+                (rec_vid && !yt_client_busy(g_app.yt) && !updater_busy())) {
+                if (proxy_miss || rec_need_net)
                     au_net_pump_budget(g_app.net, 4, 4);
                 else
                     au_net_pump_budget(g_app.net, 1, 2);
@@ -1034,7 +1100,7 @@ int main(void)
             yt_client_idle(g_app.yt);
         updater_idle();
         if (g_app.win && g_app.active && !playing && !prefs_win_is_open() && !qt_stream_is_fullscreen(g_app.qt) &&
-            (now - last_ctrl_tick) >= 15UL) {
+            !rec_player_is_fullscreen(g_app.rec) && (now - last_ctrl_tick) >= 15UL) {
             last_ctrl_tick = now;
             IdleControls(g_app.win);
         }
@@ -1042,6 +1108,7 @@ int main(void)
 
     prefs_win_close();
     updater_shutdown();
+    rec_player_free(g_app.rec);
     qt_stream_free(g_app.qt);
     yt_client_free(g_app.yt);
     local_proxy_free(g_app.proxy);

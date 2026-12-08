@@ -29,6 +29,12 @@ target_compile_definitions(aura_engine PUBLIC AU_UA_KIND=${AURA_UA_KIND})
 set_property(SOURCE ${AURA_ENGINE_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS AU_HEAP_ZONE=1)
 
 include(third_party/mbedtls.cmake)
+include(third_party/faad2.cmake)
+include(third_party/h264bsd.cmake)
+target_link_libraries(aura_engine PUBLIC rec_faad2 rec_h264bsd)
+if(AURA_MACOS9)
+    target_compile_definitions(aura_engine PUBLIC RECORDILLA_MACOS9=1)
+endif()
 
 if(AURA_MACOS9)
     file(STRINGS ${CMAKE_SOURCE_DIR}/src/app/version.h m9t_ver_line REGEX "^#define MAC9TUBE_VERSION ")
@@ -68,6 +74,7 @@ if(AURA_MACOS9)
         src/app/yt_innertube.c
         src/app/qt_stream.c
         src/app/rec_ipc.c
+        src/app/rec_player.c
         src/app/updater_parse.c
         src/app/updater_mac.c
         src/platform/macos9/net_ot.c
