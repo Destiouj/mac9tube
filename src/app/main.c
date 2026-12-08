@@ -273,7 +273,7 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
             const char *lbl = (vf && vf->label[0]) ? vf->label : (info->video_label[0] ? info->video_label : "MP4");
             bool muxed = vf ? vf->is_muxed : info->video_is_muxed;
             spec.primary_url = vf ? vf->url : info->video_url;
-            spec.primary_len = vf ? vf->content_len : info->video_len;
+            spec.primary_len = vf ? vf->len : info->video_len;
             spec.audio_url = (!muxed && info->audio_url) ? info->audio_url : NULL;
             spec.audio_len = spec.audio_url ? info->audio_len : 0;
             spec.want_video = true;
