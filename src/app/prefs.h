@@ -11,6 +11,7 @@ typedef struct Mac9Prefs {
     bool play_fullscreen; /* open video in fullscreen window */
     bool auto_next;       /* auto-play next track in playlist */
     bool buffer_full_ram; /* false = quiet stream (no HDD), true = download full video to RAM */
+    bool use_recordilla;  /* hand off playback to standalone Recordilla player ('RCDL') */
     bool check_updates;   /* check GitHub Releases on launch */
 } Mac9Prefs;
 

@@ -16,6 +16,7 @@
 #include "local_proxy.h"
 #include "prefs.h"
 #include "qt_stream.h"
+#include "rec_ipc.h"
 #include "updater.h"
 #include "version.h"
 #include "yt_innertube.h"
@@ -64,7 +65,8 @@ enum {
     kOpt720 = 8,
     kOptFullscreen = 10,
     kOptAutoNext = 11,
-    kOptRamFull = 12
+    kOptRamFull = 12,
+    kOptRecordilla = 13
 };
 
 typedef struct App {
@@ -209,6 +211,7 @@ static void sync_menus(void)
         CheckItem(om, kOptFullscreen, g_app.prefs.play_fullscreen);
         CheckItem(om, kOptAutoNext, g_app.prefs.auto_next);
         CheckItem(om, kOptRamFull, g_app.prefs.buffer_full_ram);
+        CheckItem(om, kOptRecordilla, g_app.prefs.use_recordilla);
     }
 }
 
@@ -261,6 +264,19 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
 
     const YtVideoFmt *vf = g_app.want_video ? yt_media_pick_video(info, g_app.prefs.video_res) : NULL;
     char msg[160];
+    if (g_app.prefs.use_recordilla &&
+        rec_ipc_play(info, g_app.want_video, g_app.prefs.video_res, g_app.prefs.play_fullscreen)) {
+        const char *lbl =
+            (g_app.want_video && (vf || info->video_url))
+                ? ((vf && vf->label[0]) ? vf->label : (info->video_label[0] ? info->video_label : "MP4"))
+                : "AAC";
+        snprintf(msg, sizeof msg, "Playing in Recordilla (%s) - %s", lbl, info->title);
+        set_banner(msg);
+        yt_media_info_free(info);
+        sync_menus();
+        return;
+    }
+
     if (g_app.want_video && (vf || info->video_url)) {
         const char *lbl = (vf && vf->label[0]) ? vf->label : (info->video_label[0] ? info->video_label : "MP4");
         snprintf(msg, sizeof msg, "Playing %s - %s", lbl, info->title);
@@ -408,6 +424,7 @@ static void do_stop(void)
     yt_client_cancel(g_app.yt);
     qt_stream_stop(g_app.qt);
     set_banner("Stopped.");
+    rec_ipc_stop();
     sync_menus();
 }
 
@@ -683,6 +700,9 @@ static void handle_menu(long choice)
             break;
         case kOptRamFull:
             g_app.prefs.buffer_full_ram = !g_app.prefs.buffer_full_ram;
+            break;
+        case kOptRecordilla:
+            g_app.prefs.use_recordilla = !g_app.prefs.use_recordilla;
             break;
         default:
             changed = false;

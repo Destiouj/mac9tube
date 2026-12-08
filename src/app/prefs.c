@@ -11,7 +11,7 @@
 enum {
     kResMenuID = 131,
     kPrefsW = 340,
-    kPrefsH = 250
+    kPrefsH = 276
 };
 
 static const int kResTable[5] = {144, 240, 360, 480, 720};
@@ -41,6 +41,7 @@ void prefs_defaults(Mac9Prefs *p)
     p->play_fullscreen = false;
     p->auto_next = true;
     p->buffer_full_ram = false; /* quiet live stream by default (no HDD, no full download) */
+    p->use_recordilla = true;   /* use standalone Recordilla system player when installed */
     p->check_updates = true;
 }
 
@@ -88,6 +89,8 @@ void prefs_load(Mac9Prefs *p)
             p->auto_next = atoi(line + 10) != 0;
         } else if (strncmp(line, "buffer_full_ram=", 16) == 0) {
             p->buffer_full_ram = atoi(line + 16) != 0;
+        } else if (strncmp(line, "use_recordilla=", 15) == 0) {
+            p->use_recordilla = atoi(line + 15) != 0;
         } else if (strncmp(line, "check_updates=", 14) == 0) {
             p->check_updates = atoi(line + 14) != 0;
         }
@@ -113,9 +116,9 @@ void prefs_save(const Mac9Prefs *p)
     char buf[256];
     int n = snprintf(buf, sizeof buf,
                      "default_video=%d\rvideo_res=%d\rplay_fullscreen=%d\rauto_next=%d\rbuffer_full_ram=%d\r"
-                     "check_updates=%d\r",
+                     "use_recordilla=%d\rcheck_updates=%d\r",
                      p->default_video ? 1 : 0, p->video_res, p->play_fullscreen ? 1 : 0, p->auto_next ? 1 : 0,
-                     p->buffer_full_ram ? 1 : 0, p->check_updates ? 1 : 0);
+                     p->buffer_full_ram ? 1 : 0, p->use_recordilla ? 1 : 0, p->check_updates ? 1 : 0);
     if (n > 0) {
         long cnt = (long)n;
         SetFPos(ref, fsFromStart, 0);
@@ -136,6 +139,7 @@ static struct {
     ControlHandle chk_fs;
     ControlHandle chk_next;
     ControlHandle chk_ram;
+    ControlHandle chk_rec;
     ControlHandle chk_upd;
     ControlHandle btn_versions;
     ControlHandle btn_ok;
@@ -163,6 +167,7 @@ static void save_and_close(void)
         PW.prefs->play_fullscreen = GetControlValue(PW.chk_fs) != 0;
         PW.prefs->auto_next = GetControlValue(PW.chk_next) != 0;
         PW.prefs->buffer_full_ram = GetControlValue(PW.chk_ram) != 0;
+        PW.prefs->use_recordilla = GetControlValue(PW.chk_rec) != 0;
         PW.prefs->check_updates = GetControlValue(PW.chk_upd) != 0;
         prefs_save(PW.prefs);
     }
@@ -227,7 +232,12 @@ void prefs_win_open(Mac9Prefs *prefs, void (*on_changed)(void))
                             (prefs && prefs->buffer_full_ram) ? 1 : 0, 0, 1, kAuControlCheckBoxAutoToggleProc, 0);
     EmbedControl(PW.chk_ram, PW.root);
 
-    Rect r_upd = {156, 18, 176, kPrefsW - 18};
+    Rect r_rec = {156, 18, 176, kPrefsW - 18};
+    PW.chk_rec = NewControl(PW.win, &r_rec, (ConstStr255Param) "\pPlay with Recordilla system player", true,
+                            (!prefs || prefs->use_recordilla) ? 1 : 0, 0, 1, kAuControlCheckBoxAutoToggleProc, 0);
+    EmbedControl(PW.chk_rec, PW.root);
+
+    Rect r_upd = {182, 18, 202, kPrefsW - 18};
     PW.chk_upd = NewControl(PW.win, &r_upd, (ConstStr255Param) "\pCheck for updates on launch", true,
                             (!prefs || prefs->check_updates) ? 1 : 0, 0, 1, kAuControlCheckBoxAutoToggleProc, 0);
     EmbedControl(PW.chk_upd, PW.root);

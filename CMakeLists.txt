@@ -67,6 +67,7 @@ if(AURA_MACOS9)
         src/app/local_proxy.c
         src/app/yt_innertube.c
         src/app/qt_stream.c
+        src/app/rec_ipc.c
         src/app/updater_parse.c
         src/app/updater_mac.c
         src/platform/macos9/net_ot.c
