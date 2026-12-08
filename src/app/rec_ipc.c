@@ -161,7 +161,8 @@ static bool ensure_recordilla_running(ProcessSerialNumber *out_psn)
     memset(&lp, 0, sizeof lp);
     lp.launchBlockID = extendedBlock;
     lp.launchEPBLength = extendedBlockLen;
-    lp.launchControlFlags = (LaunchFlags)(launchContinue | 0x0800 | launchDontSwitch);
+    /* launchContinue | launchNoFileFlags (0x0800) | launchDontSwitch (0x0200) */
+    lp.launchControlFlags = (LaunchFlags)(launchContinue | 0x0800 | 0x0200);
     lp.launchAppSpec = &spec;
     if (LaunchApplication(&lp) != noErr)
         return false;
