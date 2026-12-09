@@ -96,7 +96,7 @@ resource 'MENU' (132) {
 		"Auto-Play Next", noIcon, noKey, noMark, plain;
 		"Download Full Video (RAM)", noIcon, noKey, noMark, plain;
 		"Use Recordilla Player", noIcon, noKey, noMark, plain;
-		"Low Bandwidth Audio (48k)", noIcon, noKey, noMark, plain
+		"Low Bandwidth Audio (Opus)", noIcon, noKey, noMark, plain
 	}
 };
 

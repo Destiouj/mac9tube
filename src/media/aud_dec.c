@@ -3,11 +3,13 @@
 
 #include "core/core.h"
 #include "neaacdec.h"
+#include "opus.h"
 
 #include <string.h>
 
 struct AudDec {
     NeAACDecHandle h;
+    OpusDecoder *opus;
     uint32_t sample_rate;
     int channels;
 };
@@ -48,20 +50,45 @@ AudDec *aud_dec_open(const uint8_t *asc, size_t asc_len)
     return ad;
 }
 
+AudDec *aud_dec_open_opus(int channels, uint32_t sample_rate)
+{
+    if (channels <= 0 || channels > 2)
+        channels = 2;
+    if (sample_rate == 0)
+        sample_rate = 48000u;
+    int err = OPUS_OK;
+    OpusDecoder *od = opus_decoder_create((opus_int32)sample_rate, channels, &err);
+    if (!od || err != OPUS_OK) {
+        if (od)
+            opus_decoder_destroy(od);
+        return NULL;
+    }
+    AudDec *ad = au_calloc(sizeof *ad);
+    ad->opus = od;
+    ad->sample_rate = sample_rate;
+    ad->channels = channels;
+    return ad;
+}
+
 void aud_dec_close(AudDec *ad)
 {
     if (!ad)
         return;
     if (ad->h)
         NeAACDecClose(ad->h);
+    if (ad->opus)
+        opus_decoder_destroy(ad->opus);
     au_free(ad);
 }
 
 void aud_dec_reset(AudDec *ad)
 {
-    if (!ad || !ad->h)
+    if (!ad)
         return;
-    NeAACDecPostSeekReset(ad->h, -1);
+    if (ad->h)
+        NeAACDecPostSeekReset(ad->h, -1);
+    if (ad->opus)
+        opus_decoder_ctl(ad->opus, OPUS_RESET_STATE);
 }
 
 uint32_t aud_dec_sample_rate(const AudDec *ad) { return ad ? ad->sample_rate : 0; }
@@ -69,7 +96,24 @@ int aud_dec_channels(const AudDec *ad) { return ad ? ad->channels : 0; }
 
 int aud_dec_decode(AudDec *ad, const uint8_t *sample, size_t sample_len, int16_t *out_stereo_pcm, int max_frames)
 {
-    if (!ad || !ad->h || !sample || sample_len == 0 || !out_stereo_pcm || max_frames <= 0)
+    if (!ad || !sample || sample_len == 0 || !out_stereo_pcm || max_frames <= 0)
+        return 0;
+
+    if (ad->opus) {
+        int frames = opus_decode(ad->opus, sample, (opus_int32)sample_len, out_stereo_pcm, max_frames, 0);
+        if (frames <= 0)
+            return 0;
+        if (ad->channels == 1) {
+            for (int i = frames - 1; i >= 0; i--) {
+                int16_t s = out_stereo_pcm[i];
+                out_stereo_pcm[i * 2] = s;
+                out_stereo_pcm[i * 2 + 1] = s;
+            }
+        }
+        return frames;
+    }
+
+    if (!ad->h)
         return 0;
 
     NeAACDecFrameInfo info;

@@ -61,6 +61,11 @@ typedef struct YtMediaInfo {
     uint64_t low_audio_len;
     int low_audio_itag;
 
+    /* Low-bandwidth WebM Opus stream (itag 249 48k preferred, 250/600/251 fallback) */
+    char *opus_url;
+    uint64_t opus_len;
+    int opus_itag;
+
     /* Best direct H.264 MP4 video stream (default 240p pick) */
     char *video_url;
     uint64_t video_len;

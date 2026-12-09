@@ -11,6 +11,8 @@ typedef struct AudDec AudDec;
 
 /* Opens an AAC decoder from an MP4 esds AudioSpecificConfig. */
 AudDec *aud_dec_open(const uint8_t *asc, size_t asc_len);
+/* Opens a fixed-point Opus decoder (libopus 1.5.2). */
+AudDec *aud_dec_open_opus(int channels, uint32_t sample_rate);
 void aud_dec_close(AudDec *ad);
 void aud_dec_reset(AudDec *ad);
 

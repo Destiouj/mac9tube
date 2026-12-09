@@ -79,6 +79,8 @@ static void test_player_parse(void)
         "\"url\":\"https://rr1.googlevideo.com/audio139\\u0026x=1\"},"
         "{\"itag\":140,\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.2\\\"\",\"contentLength\":\"309288\","
         "\"url\":\"https://rr1.googlevideo.com/audio140\\u0026x=2\"},"
+        "{\"itag\":249,\"mimeType\":\"audio/webm; codecs=\\\"opus\\\"\",\"contentLength\":\"115000\","
+        "\"url\":\"https://rr1.googlevideo.com/opus249\"},"
         "{\"itag\":160,\"mimeType\":\"video/mp4; codecs=\\\"avc1.4D400B\\\"\",\"width\":256,\"height\":144,\"qualityLabel\":\"144p\","
         "\"contentLength\":\"195278\",\"url\":\"https://rr1.googlevideo.com/vid160\"},"
         "{\"itag\":133,\"mimeType\":\"video/mp4; codecs=\\\"avc1.4D400C\\\"\",\"width\":426,\"height\":240,\"qualityLabel\":\"240p\","
@@ -96,6 +98,9 @@ static void test_player_parse(void)
     CHECK(info.low_audio_itag == 139);
     CHECK(info.low_audio_len == 117526);
     CHECK(strcmp(info.low_audio_url, "https://rr1.googlevideo.com/audio139&x=1") == 0);
+    CHECK(info.opus_itag == 249);
+    CHECK(info.opus_len == 115000);
+    CHECK(strcmp(info.opus_url, "https://rr1.googlevideo.com/opus249") == 0);
     CHECK(info.video_itag == 133);
     CHECK(strcmp(info.video_label, "240p") == 0);
     CHECK(!info.video_is_muxed);

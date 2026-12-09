@@ -99,6 +99,7 @@ void yt_media_info_free(YtMediaInfo *info)
         return;
     au_free(info->audio_url);
     au_free(info->low_audio_url);
+    au_free(info->opus_url);
     au_free(info->video_url);
     for (int i = 0; i < info->video_fmt_count && i < YT_MAX_VID_FORMATS; i++)
         au_free(info->video_fmts[i].url);
@@ -879,6 +880,21 @@ static int audio_rank(int itag, const char *mime)
     return 0;
 }
 
+static int opus_rank(int itag, const char *mime)
+{
+    if (!mime || !strstr(mime, "audio/webm") || !strstr(mime, "opus"))
+        return 0;
+    if (itag == 249)
+        return 100; /* ~48k low-bandwidth Opus */
+    if (itag == 250)
+        return 85; /* ~70k Opus */
+    if (itag == 600)
+        return 75; /* ~33k ultra-low Opus */
+    if (itag == 251)
+        return 60; /* ~128k Opus */
+    return 40;
+}
+
 static int video_rank(int itag, const char *mime)
 {
     if (itag == 18)
@@ -957,7 +973,7 @@ static void record_video_fmt(YtMediaInfo *out, int itag, int width, int height, 
 }
 
 static void scan_formats_array(const char *json, size_t arr_start, size_t arr_end, bool is_muxed_array,
-                               int *best_audio_rank, int *best_video_rank, YtMediaInfo *out)
+                               int *best_audio_rank, int *best_opus_rank, int *best_video_rank, YtMediaInfo *out)
 {
     size_t pos = skip_ws(json, arr_start, arr_end);
     if (pos >= arr_end || json[pos] != '[')
@@ -1011,6 +1027,14 @@ static void scan_formats_array(const char *json, size_t arr_start, size_t arr_en
                 out->low_audio_url = au_strndup(urlb.data, urlb.len);
                 out->low_audio_len = clen;
                 out->low_audio_itag = itag;
+            }
+            int opr = opus_rank(itag, mime);
+            if (opr > *best_opus_rank) {
+                *best_opus_rank = opr;
+                au_free(out->opus_url);
+                out->opus_url = au_strndup(urlb.data, urlb.len);
+                out->opus_len = clen;
+                out->opus_itag = itag;
             }
             if (is_h264_mp4(itag, mime)) {
                 bool muxed = is_muxed_array || (itag == 18);
@@ -1078,14 +1102,14 @@ void yt_parse_player_json(const char *video_id, const char *json, size_t len, Yt
         return;
     }
 
-    int best_audio = 0, best_video = 0;
+    int best_audio = 0, best_opus = 0, best_video = 0;
     size_t fs = 0, fe = 0;
     if (json_obj_get(json, sds, sde, "formats", &fs, &fe))
-        scan_formats_array(json, fs, fe, true, &best_audio, &best_video, out);
+        scan_formats_array(json, fs, fe, true, &best_audio, &best_opus, &best_video, out);
     if (json_obj_get(json, sds, sde, "adaptiveFormats", &fs, &fe))
-        scan_formats_array(json, fs, fe, false, &best_audio, &best_video, out);
+        scan_formats_array(json, fs, fe, false, &best_audio, &best_opus, &best_video, out);
 
-    if (!out->audio_url && !out->video_url) {
+    if (!out->audio_url && !out->opus_url && !out->video_url) {
         snprintf(out->error, sizeof out->error, "No direct M4A/MP4 stream URL found");
         return;
     }
@@ -1395,7 +1419,7 @@ void yt_client_idle(YtClient *yt)
         if (!failed) {
             yt_parse_player_json(vid, resp.data, resp.len, &info);
             const YtVideoFmt *vf = yt_media_pick_video(&info, 360);
-            if (info.ok && vf && vf->is_muxed && vf->url && vf->url[0])
+            if (info.ok && ((vf && vf->is_muxed && vf->url && vf->url[0]) || (info.opus_url && info.opus_url[0])))
                 have_muxed = true;
         }
         au_buf_free(&resp);
