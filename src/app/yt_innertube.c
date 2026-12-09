@@ -98,6 +98,7 @@ void yt_media_info_free(YtMediaInfo *info)
     if (!info)
         return;
     au_free(info->audio_url);
+    au_free(info->low_audio_url);
     au_free(info->video_url);
     for (int i = 0; i < info->video_fmt_count && i < YT_MAX_VID_FORMATS; i++)
         au_free(info->video_fmts[i].url);
@@ -1005,6 +1006,11 @@ static void scan_formats_array(const char *json, size_t arr_start, size_t arr_en
                 out->audio_url = au_strndup(urlb.data, urlb.len);
                 out->audio_len = clen;
                 out->audio_itag = itag;
+            }
+            if (itag == 139 && !out->low_audio_url) {
+                out->low_audio_url = au_strndup(urlb.data, urlb.len);
+                out->low_audio_len = clen;
+                out->low_audio_itag = itag;
             }
             if (is_h264_mp4(itag, mime)) {
                 bool muxed = is_muxed_array || (itag == 18);

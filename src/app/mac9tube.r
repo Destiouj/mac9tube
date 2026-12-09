@@ -95,7 +95,8 @@ resource 'MENU' (132) {
 		"Fullscreen Video", noIcon, noKey, noMark, plain;
 		"Auto-Play Next", noIcon, noKey, noMark, plain;
 		"Download Full Video (RAM)", noIcon, noKey, noMark, plain;
-		"Use Recordilla Player", noIcon, noKey, noMark, plain
+		"Use Recordilla Player", noIcon, noKey, noMark, plain;
+		"Low Bandwidth Audio (48k)", noIcon, noKey, noMark, plain
 	}
 };
 

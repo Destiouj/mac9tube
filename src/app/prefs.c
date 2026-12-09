@@ -41,7 +41,8 @@ void prefs_defaults(Mac9Prefs *p)
     p->play_fullscreen = false;
     p->auto_next = true;
     p->buffer_full_ram = false; /* quiet live stream by default (no HDD, no full download) */
-    p->use_recordilla = true;   /* use standalone Recordilla system player when installed */
+    p->use_recordilla = true;   /* use embedded Recordilla player engine */
+    p->low_bw_audio = false;    /* 128k AAC-LC (itag 140) by default; true = 48k HE-AAC (itag 139) */
     p->check_updates = true;
 }
 
@@ -91,6 +92,8 @@ void prefs_load(Mac9Prefs *p)
             p->buffer_full_ram = atoi(line + 16) != 0;
         } else if (strncmp(line, "use_recordilla=", 15) == 0) {
             p->use_recordilla = atoi(line + 15) != 0;
+        } else if (strncmp(line, "low_bw_audio=", 13) == 0) {
+            p->low_bw_audio = atoi(line + 13) != 0;
         } else if (strncmp(line, "check_updates=", 14) == 0) {
             p->check_updates = atoi(line + 14) != 0;
         }
@@ -116,9 +119,10 @@ void prefs_save(const Mac9Prefs *p)
     char buf[256];
     int n = snprintf(buf, sizeof buf,
                      "default_video=%d\rvideo_res=%d\rplay_fullscreen=%d\rauto_next=%d\rbuffer_full_ram=%d\r"
-                     "use_recordilla=%d\rcheck_updates=%d\r",
+                     "use_recordilla=%d\rlow_bw_audio=%d\rcheck_updates=%d\r",
                      p->default_video ? 1 : 0, p->video_res, p->play_fullscreen ? 1 : 0, p->auto_next ? 1 : 0,
-                     p->buffer_full_ram ? 1 : 0, p->use_recordilla ? 1 : 0, p->check_updates ? 1 : 0);
+                     p->buffer_full_ram ? 1 : 0, p->use_recordilla ? 1 : 0, p->low_bw_audio ? 1 : 0,
+                     p->check_updates ? 1 : 0);
     if (n > 0) {
         long cnt = (long)n;
         SetFPos(ref, fsFromStart, 0);

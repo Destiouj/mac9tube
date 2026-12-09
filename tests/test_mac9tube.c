@@ -93,6 +93,9 @@ static void test_player_parse(void)
     CHECK(info.audio_itag == 140);
     CHECK(info.audio_len == 309288);
     CHECK(strcmp(info.audio_url, "https://rr1.googlevideo.com/audio140&x=2") == 0);
+    CHECK(info.low_audio_itag == 139);
+    CHECK(info.low_audio_len == 117526);
+    CHECK(strcmp(info.low_audio_url, "https://rr1.googlevideo.com/audio139&x=1") == 0);
     CHECK(info.video_itag == 133);
     CHECK(strcmp(info.video_label, "240p") == 0);
     CHECK(!info.video_is_muxed);

@@ -67,7 +67,8 @@ enum {
     kOptFullscreen = 10,
     kOptAutoNext = 11,
     kOptRamFull = 12,
-    kOptRecordilla = 13
+    kOptRecordilla = 13,
+    kOptLowBwAudio = 14
 };
 
 typedef struct App {
@@ -215,6 +216,7 @@ static void sync_menus(void)
         CheckItem(om, kOptAutoNext, g_app.prefs.auto_next);
         CheckItem(om, kOptRamFull, g_app.prefs.buffer_full_ram);
         CheckItem(om, kOptRecordilla, g_app.prefs.use_recordilla);
+        CheckItem(om, kOptLowBwAudio, g_app.prefs.low_bw_audio);
     }
 }
 
@@ -284,6 +286,8 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
     snprintf(g_app.now_author, sizeof g_app.now_author, "%s", info->author);
 
     const YtVideoFmt *vf = g_app.want_video ? yt_media_pick_video(info, g_app.prefs.video_res) : NULL;
+    const char *aud_url = (g_app.prefs.low_bw_audio && info->low_audio_url) ? info->low_audio_url : info->audio_url;
+    uint64_t aud_len = (g_app.prefs.low_bw_audio && info->low_audio_url) ? info->low_audio_len : info->audio_len;
     char msg[160];
     if (g_app.prefs.use_recordilla && g_app.rec) {
         RecStreamSpec spec;
@@ -293,15 +297,16 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
             bool muxed = vf ? vf->is_muxed : info->video_is_muxed;
             spec.primary_url = vf ? vf->url : info->video_url;
             spec.primary_len = vf ? vf->len : info->video_len;
-            spec.audio_url = (!muxed && info->audio_url) ? info->audio_url : NULL;
-            spec.audio_len = spec.audio_url ? info->audio_len : 0;
+            spec.audio_url = (!muxed && aud_url) ? aud_url : NULL;
+            spec.audio_len = spec.audio_url ? aud_len : 0;
             spec.want_video = true;
             snprintf(msg, sizeof msg, "Playing %s - %s", lbl, info->title);
         } else {
-            spec.primary_url = info->audio_url;
-            spec.primary_len = info->audio_len;
+            spec.primary_url = aud_url;
+            spec.primary_len = aud_len;
             spec.want_video = false;
-            snprintf(msg, sizeof msg, "Playing M4A - %s", info->title);
+            snprintf(msg, sizeof msg, "Playing %s - %s",
+                     (g_app.prefs.low_bw_audio && info->low_audio_url) ? "48k M4A" : "M4A", info->title);
         }
         spec.user_agent = info->stream_ua;
         spec.title = info->title;
@@ -768,6 +773,9 @@ static void handle_menu(long choice)
             break;
         case kOptRecordilla:
             g_app.prefs.use_recordilla = !g_app.prefs.use_recordilla;
+            break;
+        case kOptLowBwAudio:
+            g_app.prefs.low_bw_audio = !g_app.prefs.low_bw_audio;
             break;
         default:
             changed = false;

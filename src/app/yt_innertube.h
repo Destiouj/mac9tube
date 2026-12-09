@@ -56,6 +56,11 @@ typedef struct YtMediaInfo {
     uint64_t audio_len;
     int audio_itag;
 
+    /* Low-bandwidth M4A audio stream (itag 139: 48k HE-AAC) */
+    char *low_audio_url;
+    uint64_t low_audio_len;
+    int low_audio_itag;
+
     /* Best direct H.264 MP4 video stream (default 240p pick) */
     char *video_url;
     uint64_t video_len;
