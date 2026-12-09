@@ -236,6 +236,7 @@ static void update_scrollbar(void)
 /* ---- YouTube callbacks ---- */
 
 static void start_resolve_video(const char *vid, const char *hint_title, int idx);
+static void on_search_done(void *ctx, const YtSearchResult *res);
 
 static void play_track_at(int idx)
 {
