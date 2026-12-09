@@ -167,48 +167,61 @@ static void compute_layout(RecPlayer *p)
     else
         box = p->rect;
 
-    /* Transport bar along bottom */
-    p->r_bar.left = (short)(box.left + 1);
-    p->r_bar.right = (short)(box.right - 1);
-    p->r_bar.bottom = (short)(box.bottom - 1);
-    p->r_bar.top = (short)(p->r_bar.bottom - kCtrlBarH);
+    short vid_bottom = box.bottom;
+    if (p->fs_win) {
+        /* Fullscreen: hide all UI chrome for pure video & maximum PPC performance */
+        SetRect(&p->r_bar, 0, 0, 0, 0);
+        SetRect(&p->r_btn_play, 0, 0, 0, 0);
+        SetRect(&p->r_btn_fs, 0, 0, 0, 0);
+        SetRect(&p->r_btn_vol_up, 0, 0, 0, 0);
+        SetRect(&p->r_btn_vol_dn, 0, 0, 0, 0);
+        SetRect(&p->r_scrub, 0, 0, 0, 0);
+    } else {
+        /* Transport bar along bottom */
+        p->r_bar.left = (short)(box.left + 1);
+        p->r_bar.right = (short)(box.right - 1);
+        p->r_bar.bottom = (short)(box.bottom - 1);
+        p->r_bar.top = (short)(p->r_bar.bottom - kCtrlBarH);
+        vid_bottom = p->r_bar.top;
 
-    short by0 = (short)(p->r_bar.top + 4);
-    short by1 = (short)(p->r_bar.bottom - 4);
+        short by0 = (short)(p->r_bar.top + 4);
+        short by1 = (short)(p->r_bar.bottom - 4);
 
-    p->r_btn_play.left = (short)(p->r_bar.left + 6);
-    p->r_btn_play.right = (short)(p->r_btn_play.left + 44);
-    p->r_btn_play.top = by0;
-    p->r_btn_play.bottom = by1;
+        p->r_btn_play.left = (short)(p->r_bar.left + 6);
+        p->r_btn_play.right = (short)(p->r_btn_play.left + 44);
+        p->r_btn_play.top = by0;
+        p->r_btn_play.bottom = by1;
 
-    p->r_btn_fs.right = (short)(p->r_bar.right - 6);
-    p->r_btn_fs.left = (short)(p->r_btn_fs.right - 28);
-    p->r_btn_fs.top = by0;
-    p->r_btn_fs.bottom = by1;
+        p->r_btn_fs.right = (short)(p->r_bar.right - 6);
+        p->r_btn_fs.left = (short)(p->r_btn_fs.right - 28);
+        p->r_btn_fs.top = by0;
+        p->r_btn_fs.bottom = by1;
 
-    p->r_btn_vol_up.right = (short)(p->r_btn_fs.left - 4);
-    p->r_btn_vol_up.left = (short)(p->r_btn_vol_up.right - 20);
-    p->r_btn_vol_up.top = by0;
-    p->r_btn_vol_up.bottom = by1;
+        p->r_btn_vol_up.right = (short)(p->r_btn_fs.left - 4);
+        p->r_btn_vol_up.left = (short)(p->r_btn_vol_up.right - 20);
+        p->r_btn_vol_up.top = by0;
+        p->r_btn_vol_up.bottom = by1;
 
-    p->r_btn_vol_dn.right = (short)(p->r_btn_vol_up.left - 2);
-    p->r_btn_vol_dn.left = (short)(p->r_btn_vol_dn.right - 20);
-    p->r_btn_vol_dn.top = by0;
-    p->r_btn_vol_dn.bottom = by1;
+        p->r_btn_vol_dn.right = (short)(p->r_btn_vol_up.left - 2);
+        p->r_btn_vol_dn.left = (short)(p->r_btn_vol_dn.right - 20);
+        p->r_btn_vol_dn.top = by0;
+        p->r_btn_vol_dn.bottom = by1;
 
-    /* Leave 42px on left for MM:SS and 44px on right for MM:SS */
-    p->r_scrub.left = (short)(p->r_btn_play.right + 46);
-    p->r_scrub.right = (short)(p->r_btn_vol_dn.left - 48);
-    p->r_scrub.top = (short)(p->r_bar.top + 8);
-    p->r_scrub.bottom = (short)(p->r_bar.bottom - 8);
-    if (p->r_scrub.right < p->r_scrub.left + 20)
-        p->r_scrub.right = (short)(p->r_scrub.left + 20);
+        /* Leave 42px on left for MM:SS and 44px on right for MM:SS */
+        p->r_scrub.left = (short)(p->r_btn_play.right + 46);
+        p->r_scrub.right = (short)(p->r_btn_vol_dn.left - 48);
+        p->r_scrub.top = (short)(p->r_bar.top + 8);
+        p->r_scrub.bottom = (short)(p->r_bar.bottom - 8);
+        if (p->r_scrub.right < p->r_scrub.left + 20)
+            p->r_scrub.right = (short)(p->r_scrub.left + 20);
+    }
 
-    /* Video destination rect inside [box.top+1 .. r_bar.top-1] */
+    /* Video destination rect inside [box.top .. vid_bottom] */
     long vw = (p->v_demux.video.present && p->v_demux.video.width > 0) ? p->v_demux.video.width : 16;
     long vh = (p->v_demux.video.present && p->v_demux.video.height > 0) ? p->v_demux.video.height : 9;
-    short avail_w = (short)((box.right - box.left) - 4);
-    short avail_h = (short)((p->r_bar.top - box.top) - 4);
+    short pad = p->fs_win ? 0 : 4;
+    short avail_w = (short)((box.right - box.left) - pad);
+    short avail_h = (short)((vid_bottom - box.top) - pad);
     if (avail_w < 32)
         avail_w = 32;
     if (avail_h < 24)
@@ -235,7 +248,7 @@ static void compute_layout(RecPlayer *p)
         fh = 24;
 
     short cx = (short)((box.left + box.right - fw) / 2);
-    short cy = (short)((box.top + p->r_bar.top - fh) / 2);
+    short cy = (short)((box.top + vid_bottom - fh) / 2);
     p->vid_dst_rect.left = cx;
     p->vid_dst_rect.top = cy;
     p->vid_dst_rect.right = (short)(cx + fw);
@@ -313,6 +326,8 @@ static void fmt_mmss(uint32_t ms, char out[16])
 
 static void draw_ctrl_bar(RecPlayer *p)
 {
+    if (!p || p->fs_win)
+        return;
     WindowPtr aw = active_win(p);
     if (!aw)
         return;
@@ -444,13 +459,14 @@ static void draw_canvas(RecPlayer *p, WindowPtr target, const Rect *box)
     GetPort(&saved);
     SetPort((GrafPtr)target);
 
-    RGBColor bg = {0x1010, 0x1010, 0x1414};
+    RGBColor bg = (target == p->fs_win) ? (RGBColor){0, 0, 0} : (RGBColor){0x1010, 0x1010, 0x1414};
     RGBColor br = {0x5555, 0x5555, 0x5A5A};
     RGBColor fg = {0xF0F0, 0xF0F0, 0xF0F0};
     RGBColor dim = {0x8888, 0x8888, 0x9090};
 
     Rect vid_area = *box;
-    vid_area.bottom = p->r_bar.top;
+    if (!p->fs_win)
+        vid_area.bottom = p->r_bar.top;
     RGBBackColor(&bg);
     EraseRect(&vid_area);
     if (!p->fs_win) {
@@ -497,7 +513,7 @@ static void draw_canvas(RecPlayer *p, WindowPtr target, const Rect *box)
         }
     }
 
-    if (target == active_win(p))
+    if (target == active_win(p) && !p->fs_win)
         draw_ctrl_bar(p);
 
     ForeColor(blackColor);
@@ -919,11 +935,13 @@ static void step_playing(RecPlayer *p)
         stream_buf_consume_to(p->a_sb, p->a_demux.audio.samples[p->a_idx].offset);
     }
 
-    /* 4. Update scrub bar every 15 ticks (4 Hz — light on CPU!) */
-    unsigned long nt = TickCount();
-    if ((nt - p->last_bar_tick) >= 15UL) {
-        p->last_bar_tick = nt;
-        draw_ctrl_bar(p);
+    /* 4. Update scrub bar every 15 ticks (skipped in fullscreen for max perf!) */
+    if (!p->fs_win) {
+        unsigned long nt = TickCount();
+        if ((nt - p->last_bar_tick) >= 15UL) {
+            p->last_bar_tick = nt;
+            draw_ctrl_bar(p);
+        }
     }
 
     /* 5. Check end-of-track */
@@ -1205,7 +1223,6 @@ void rec_player_set_fullscreen(RecPlayer *p, bool on)
         Rect fb;
         GetWindowPortBounds(fw, &fb);
         draw_canvas(p, fw, &fb);
-        inval_active(p, &p->rect);
     } else {
         close_fs_win(p);
         free_gworld(p);
@@ -1285,8 +1302,18 @@ bool rec_player_event(RecPlayer *p, const EventRecord *ev)
                     rec_player_seek_ms(p, rec_player_position_ms(p) + 10000u);
                     return true;
                 }
+                if (ch == 0x1E || ch == '+' || ch == '=') { /* Up / +: volume up */
+                    rec_player_set_volume(p, (uint16_t)(p->volume + 32 > 256 ? 256 : p->volume + 32));
+                    return true;
+                }
+                if (ch == 0x1F || ch == '-') { /* Down / -: volume down */
+                    rec_player_set_volume(p, p->volume > 32 ? (uint16_t)(p->volume - 32) : 0);
+                    return true;
+                }
             }
         }
+        if (ev->what == mouseDown)
+            return true; /* Keyboard-only in fullscreen; no UI bar */
     }
 
     if (ev->what == mouseDown) {
