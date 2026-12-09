@@ -639,16 +639,56 @@ static bool looks_like_duration(const char *s)
     return colons >= 1 && colons <= 2 && digits >= 3;
 }
 
-/* Parses YouTube WEB browse playlist JSON (supports both 2026 lockupViewModel
- * and classic playlistVideoRenderer items). */
-void yt_parse_playlist_json(const char *json, size_t len, YtSearchResult *out)
+static void extract_continuation_token(const char *json, size_t len, char *out, size_t cap)
 {
-    memset(out, 0, sizeof *out);
-    out->is_playlist = true;
-    if (!json || len == 0) {
-        snprintf(out->error, sizeof out->error, "Empty playlist response");
+    if (!out || cap == 0)
         return;
+    out[0] = 0;
+    const char *needle = "\"continuationCommand\"";
+    size_t nlen = strlen(needle);
+    size_t pos = 0;
+    while (pos + nlen < len) {
+        const char *hit = NULL;
+        for (size_t i = pos; i + nlen <= len; i++) {
+            if (json[i] == '"' && memcmp(json + i, needle, nlen) == 0) {
+                hit = json + i;
+                break;
+            }
+        }
+        if (!hit)
+            break;
+        size_t p = skip_ws(json, (size_t)(hit - json) + nlen, len);
+        if (p >= len || json[p] != ':') {
+            pos = p;
+            continue;
+        }
+        p = skip_ws(json, p + 1, len);
+        size_t oend = skip_json_val(json, p, len);
+        if (!oend)
+            break;
+        pos = oend;
+        size_t ts = 0, te = 0;
+        if (json_obj_get(json, p, oend, "token", &ts, &te)) {
+            char tok[512] = {0};
+            if (read_json_str_copy(json, ts, te, tok, sizeof tok) && tok[0])
+                snprintf(out, cap, "%s", tok);
+        }
     }
+}
+
+/* Appends one page of YouTube WEB browse playlist JSON (supports both 2026
+ * lockupViewModel and classic playlistVideoRenderer items) into out.
+ * Returns the number of newly added items and optionally extracts the next
+ * continuationCommand.token into out_cont. */
+static int yt_parse_playlist_append(const char *json, size_t len, YtSearchResult *out, char *out_cont,
+                                    size_t out_cont_cap)
+{
+    if (out_cont && out_cont_cap > 0)
+        out_cont[0] = 0;
+    if (!json || len == 0 || !out)
+        return 0;
+
+    int before = out->count;
 
     /* Pass 1: 2026 WEB lockupViewModel items */
     const char *needle = "\"lockupViewModel\"";
@@ -756,7 +796,7 @@ void yt_parse_playlist_json(const char *json, size_t len, YtSearchResult *out)
     }
 
     /* Pass 2: Fallback for classic playlistVideoRenderer */
-    if (out->count == 0) {
+    if (out->count == before) {
         const char *pn = "\"playlistVideoRenderer\"";
         size_t pnl = strlen(pn);
         pos = 0;
@@ -802,6 +842,21 @@ void yt_parse_playlist_json(const char *json, size_t len, YtSearchResult *out)
         }
     }
 
+    if (out_cont && out_cont_cap > 0 && out->count > before)
+        extract_continuation_token(json, len, out_cont, out_cont_cap);
+
+    return out->count - before;
+}
+
+void yt_parse_playlist_json(const char *json, size_t len, YtSearchResult *out)
+{
+    memset(out, 0, sizeof *out);
+    out->is_playlist = true;
+    if (!json || len == 0) {
+        snprintf(out->error, sizeof out->error, "Empty playlist response");
+        return;
+    }
+    yt_parse_playlist_append(json, len, out, NULL, 0);
     if (out->count == 0) {
         snprintf(out->error, sizeof out->error, "No videos found in playlist");
         return;
@@ -1048,6 +1103,10 @@ struct YtClient {
     YtSearchDoneFn search_cb;
     YtPlayerDoneFn player_cb;
     void *cb_ctx;
+
+    /* Multi-page playlist accumulator */
+    YtSearchResult *pl_accum;
+    int pl_pages;
 };
 
 static void append_json_escaped(AuBuf *b, const char *s)
@@ -1096,6 +1155,11 @@ void yt_client_cancel(YtClient *yt)
     yt->search_cb = NULL;
     yt->player_cb = NULL;
     yt->cb_ctx = NULL;
+    if (yt->pl_accum) {
+        au_free(yt->pl_accum);
+        yt->pl_accum = NULL;
+    }
+    yt->pl_pages = 0;
 }
 
 void yt_client_free(YtClient *yt)
@@ -1219,6 +1283,9 @@ bool yt_client_playlist(YtClient *yt, const char *playlist_id, YtSearchDoneFn cb
     yt->op = YT_OP_PLAYLIST;
     yt->search_cb = cb;
     yt->cb_ctx = ctx;
+    yt->pl_accum = au_calloc(sizeof *yt->pl_accum);
+    yt->pl_accum->is_playlist = true;
+    yt->pl_pages = 0;
 
     char body[384];
     int n = snprintf(body, sizeof body,
@@ -1351,17 +1418,62 @@ void yt_client_idle(YtClient *yt)
     yt->player_cb = NULL;
     yt->cb_ctx = NULL;
 
-    if ((op == YT_OP_SEARCH || op == YT_OP_PLAYLIST) && scb) {
-        YtSearchResult res;
-        memset(&res, 0, sizeof res);
-        res.is_playlist = (op == YT_OP_PLAYLIST);
+    if (op == YT_OP_PLAYLIST && scb) {
+        YtSearchResult *acc = yt->pl_accum;
+        if (!acc) {
+            acc = au_calloc(sizeof *acc);
+            acc->is_playlist = true;
+            yt->pl_accum = acc;
+        }
+        char cont_tok[512] = {0};
+        int added = 0;
+        if (!failed)
+            added = yt_parse_playlist_append(resp.data, resp.len, acc, cont_tok, sizeof cont_tok);
+        yt->pl_pages++;
+        au_buf_free(&resp);
+
+        if (!failed && cont_tok[0] && added > 0 && acc->count < YT_MAX_RESULTS && yt->pl_pages < 12) {
+            AuBuf cbody;
+            au_buf_init(&cbody);
+            au_buf_puts(&cbody, "{\"continuation\":");
+            append_json_escaped(&cbody, cont_tok);
+            au_buf_puts(&cbody, ",\"context\":{\"client\":{\"clientName\":\"WEB\","
+                                "\"clientVersion\":\"2.20260708.00.00\",\"hl\":\"en\",\"gl\":\"US\"}}}");
+            yt->op = YT_OP_PLAYLIST;
+            yt->search_cb = scb;
+            yt->cb_ctx = cctx;
+            bool ok = start_post(yt, "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false", "Mozilla/5.0", "1",
+                                 "2.20260708.00.00", cbody.data, cbody.len);
+            au_buf_free(&cbody);
+            if (ok)
+                return;
+            yt->op = YT_OP_NONE;
+            yt->search_cb = NULL;
+            yt->cb_ctx = NULL;
+        }
+
+        yt->pl_accum = NULL;
+        yt->pl_pages = 0;
+        if (acc->count > 0) {
+            acc->ok = true;
+        } else {
+            acc->ok = false;
+            snprintf(acc->error, sizeof acc->error, "%s",
+                     failed && err[0] ? err : "No videos found in playlist");
+        }
+        scb(cctx, acc);
+        au_free(acc);
+        return;
+    }
+
+    if (op == YT_OP_SEARCH && scb) {
+        YtSearchResult *res = au_calloc(sizeof *res);
         if (failed)
-            snprintf(res.error, sizeof res.error, "%s", err[0] ? err : "Request failed");
-        else if (op == YT_OP_PLAYLIST)
-            yt_parse_playlist_json(resp.data, resp.len, &res);
+            snprintf(res->error, sizeof res->error, "%s", err[0] ? err : "Request failed");
         else
-            yt_parse_search_json(resp.data, resp.len, &res);
-        scb(cctx, &res);
+            yt_parse_search_json(resp.data, resp.len, res);
+        scb(cctx, res);
+        au_free(res);
     } else if (op == YT_OP_PLAYER_IOS && pcb) {
         YtMediaInfo info;
         memset(&info, 0, sizeof info);

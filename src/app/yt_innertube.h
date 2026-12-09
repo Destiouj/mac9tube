@@ -12,7 +12,7 @@
 
 #define YT_IOS_UA "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 #define YT_ANDROID_UA "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
-#define YT_MAX_RESULTS 50
+#define YT_MAX_RESULTS 500
 #define YT_MAX_VID_FORMATS 6
 
 typedef struct YtVideoFmt {
