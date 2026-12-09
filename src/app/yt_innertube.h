@@ -27,6 +27,8 @@ typedef struct YtVideoFmt {
 
 typedef struct YtSearchItem {
     char video_id[16];
+    char playlist_id[64];
+    bool is_playlist;
     char title[128];
     char author[64];
     char duration[16];

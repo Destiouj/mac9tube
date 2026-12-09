@@ -31,18 +31,42 @@ static void test_vid_extract(void)
 static void test_search_parse(void)
 {
     const char *sample =
-        "{\"contents\":{\"videoRenderer\":{\"videoId\":\"K0HSD_i2DvA\","
+        "{\"contents\":["
+        "{\"videoRenderer\":{\"videoId\":\"K0HSD_i2DvA\","
         "\"title\":{\"runs\":[{\"text\":\"Daft Punk - Around The World\"}]},"
         "\"ownerText\":{\"runs\":[{\"text\":\"Daft Punk\"}]},"
-        "\"lengthText\":{\"simpleText\":\"4:01\"}}}}";
+        "\"lengthText\":{\"simpleText\":\"4:01\"}}},"
+        "{\"playlistRenderer\":{\"playlistId\":\"PLMC9KNkIncKtPzgY-5rmhvj7fax8fdxoj\","
+        "\"title\":{\"simpleText\":\"Best Classic Hits\"},"
+        "\"longBylineText\":{\"runs\":[{\"text\":\"MusicMix\"}]},"
+        "\"videoCount\":\"42\"}},"
+        "{\"lockupViewModel\":{\"contentId\":\"OLAK5uy_n0123456789abcdef\","
+        "\"contentType\":\"LOCKUP_CONTENT_TYPE_PLAYLIST\","
+        "\"contentImage\":{\"text\":\"14 videos\"},"
+        "\"metadata\":{\"lockupMetadataViewModel\":{"
+        "\"title\":{\"content\":\"Discovery Full Album\"},"
+        "\"metadata\":{\"contentMetadataViewModel\":{\"metadataRows\":[{\"metadataParts\":["
+        "{\"text\":{\"content\":\"Daft Punk\"}}]}]}}}}}"
+        "]}";
     YtSearchResult res;
     yt_parse_search_json(sample, strlen(sample), &res);
     CHECK(res.ok);
-    CHECK(res.count == 1);
+    CHECK(res.count == 3);
+    CHECK(!res.items[0].is_playlist);
     CHECK(strcmp(res.items[0].video_id, "K0HSD_i2DvA") == 0);
     CHECK(strcmp(res.items[0].title, "Daft Punk - Around The World") == 0);
     CHECK(strcmp(res.items[0].author, "Daft Punk") == 0);
     CHECK(strcmp(res.items[0].duration, "4:01") == 0);
+    CHECK(res.items[1].is_playlist);
+    CHECK(strcmp(res.items[1].playlist_id, "PLMC9KNkIncKtPzgY-5rmhvj7fax8fdxoj") == 0);
+    CHECK(strcmp(res.items[1].title, "Best Classic Hits") == 0);
+    CHECK(strcmp(res.items[1].author, "MusicMix") == 0);
+    CHECK(strcmp(res.items[1].duration, "42 vid") == 0);
+    CHECK(res.items[2].is_playlist);
+    CHECK(strcmp(res.items[2].playlist_id, "OLAK5uy_n0123456789abcdef") == 0);
+    CHECK(strcmp(res.items[2].title, "Discovery Full Album") == 0);
+    CHECK(strcmp(res.items[2].author, "Daft Punk") == 0);
+    CHECK(strcmp(res.items[2].duration, "14 vid") == 0);
 }
 
 static void test_player_parse(void)

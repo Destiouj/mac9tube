@@ -109,6 +109,7 @@ typedef struct App {
     unsigned long last_click_tick;
     int last_click_idx;
     char pending_play_vid[16];
+    bool browse_playlist;
 
     char now_title[128];
     char now_author[64];
@@ -248,6 +249,23 @@ static void play_track_at(int idx)
     update_scrollbar();
     inval_window_rect(&g_app.list_body_rect);
     const YtSearchItem *it = &g_app.results.items[idx];
+    if (it->is_playlist && it->playlist_id[0]) {
+        if (!g_app.yt) {
+            set_banner("Network unavailable.");
+            return;
+        }
+        g_app.pending_play_vid[0] = 0;
+        g_app.browse_playlist = true;
+        char msg[160];
+        snprintf(msg, sizeof msg, "Opening playlist \"%s\"...", it->title);
+        set_banner(msg);
+        if (!yt_client_playlist(g_app.yt, it->playlist_id, on_search_done, NULL)) {
+            g_app.browse_playlist = false;
+            set_banner("Could not open playlist.");
+        }
+        sync_menus();
+        return;
+    }
     start_resolve_video(it->video_id, it->title, idx);
 }
 
@@ -332,6 +350,15 @@ static void on_search_done(void *ctx, const YtSearchResult *res)
     inval_window_rect(&g_app.list_rect);
 
     if (res->is_playlist && res->count > 0) {
+        if (g_app.browse_playlist) {
+            g_app.browse_playlist = false;
+            g_app.pending_play_vid[0] = 0;
+            char pmsg[128];
+            snprintf(pmsg, sizeof pmsg, "Playlist: %d videos. Double-click a track to play.", res->count);
+            set_banner(pmsg);
+            sync_menus();
+            return;
+        }
         int start_idx = 0;
         if (g_app.pending_play_vid[0]) {
             for (int i = 0; i < res->count; i++) {
@@ -345,6 +372,7 @@ static void on_search_done(void *ctx, const YtSearchResult *res)
         play_track_at(start_idx);
         return;
     }
+    g_app.browse_playlist = false;
     g_app.pending_play_vid[0] = 0;
 
     char msg[128];
@@ -412,6 +440,7 @@ static void trigger_go(void)
         return;
     }
 
+    g_app.browse_playlist = false;
     char list_id[64];
     if (yt_extract_playlist_id(p, list_id)) {
         g_app.pending_play_vid[0] = 0;
@@ -572,7 +601,13 @@ static void draw_results_list(void)
 
             RGBForeColor(sel ? &white : &black);
             TextFace(sel ? bold : 0);
-            draw_truncated(it->title, (short)(rr.left + 6), base_y, title_w);
+            if (it->is_playlist) {
+                char pl_title[144];
+                snprintf(pl_title, sizeof pl_title, "[PL] %s", it->title);
+                draw_truncated(pl_title, (short)(rr.left + 6), base_y, title_w);
+            } else {
+                draw_truncated(it->title, (short)(rr.left + 6), base_y, title_w);
+            }
 
             TextFace(0);
             RGBForeColor(sel ? &white : &gray);

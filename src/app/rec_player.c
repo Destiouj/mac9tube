@@ -462,7 +462,6 @@ static void draw_canvas(RecPlayer *p, WindowPtr target, const Rect *box)
     RGBColor bg = (target == p->fs_win) ? (RGBColor){0, 0, 0} : (RGBColor){0x1010, 0x1010, 0x1414};
     RGBColor br = {0x5555, 0x5555, 0x5A5A};
     RGBColor fg = {0xF0F0, 0xF0F0, 0xF0F0};
-    RGBColor dim = {0x8888, 0x8888, 0x9090};
 
     Rect vid_area = *box;
     if (!p->fs_win)
@@ -486,14 +485,13 @@ static void draw_canvas(RecPlayer *p, WindowPtr target, const Rect *box)
         DrawString(ps);
     } else if (p->state == PS_PLAYING && p->vdec && p->have_frame) {
         blit_gworld_to_window(p);
-    } else {
+    } else if (p->state == PS_ERROR && p->status_msg[0]) {
         RGBForeColor(&fg);
         TextFont(3);
         TextSize(10);
         TextFace(0);
-        const char *msg = p->status_msg[0] ? p->status_msg : "Ready. File > Open File (Cmd+O) or Open URL (Cmd+U).";
         Str255 ps;
-        to_pstr(msg, ps);
+        to_pstr(p->status_msg, ps);
         short tw = StringWidth(ps);
         short cx = (short)((vid_area.left + vid_area.right - tw) / 2);
         short cy = (short)((vid_area.top + vid_area.bottom) / 2);
@@ -501,16 +499,6 @@ static void draw_canvas(RecPlayer *p, WindowPtr target, const Rect *box)
             cx = (short)(vid_area.left + 10);
         MoveTo(cx, cy);
         DrawString(ps);
-
-        if (p->state == PS_PLAYING && !p->vdec) {
-            RGBForeColor(&dim);
-            TextSize(9);
-            Str255 sub;
-            to_pstr("Native AAC Audio (FAAD2 + Sound Manager, Zero QuickTime)", sub);
-            short sw = StringWidth(sub);
-            MoveTo((short)((vid_area.left + vid_area.right - sw) / 2), (short)(cy + 18));
-            DrawString(sub);
-        }
     }
 
     if (target == active_win(p) && !p->fs_win)

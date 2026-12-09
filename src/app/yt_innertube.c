@@ -373,6 +373,26 @@ static uint64_t parse_u64_val(const char *s, size_t vs, size_t ve)
 
 /* ---- JSON parsers for Search and Player ---- */
 
+static bool has_dup_playlist(const YtSearchResult *out, const char *pid)
+{
+    for (int i = 0; i < out->count; i++) {
+        if (out->items[i].is_playlist && strcmp(out->items[i].playlist_id, pid) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool looks_like_playlist_id(const char *s)
+{
+    if (!s)
+        return false;
+    size_t n = strlen(s);
+    if (n < 10)
+        return false;
+    return strncmp(s, "PL", 2) == 0 || strncmp(s, "OLAK", 4) == 0 || strncmp(s, "UU", 2) == 0 ||
+           strncmp(s, "RD", 2) == 0 || strncmp(s, "FL", 2) == 0 || strncmp(s, "LL", 2) == 0;
+}
+
 void yt_parse_search_json(const char *json, size_t len, YtSearchResult *out)
 {
     memset(out, 0, sizeof *out);
@@ -381,22 +401,45 @@ void yt_parse_search_json(const char *json, size_t len, YtSearchResult *out)
         return;
     }
 
-    const char *needle = "\"videoRenderer\"";
-    size_t nlen = strlen(needle);
+    const char *n_vid = "\"videoRenderer\"";
+    const char *n_pl = "\"playlistRenderer\"";
+    const char *n_lk = "\"lockupViewModel\"";
+    size_t l_vid = strlen(n_vid);
+    size_t l_pl = strlen(n_pl);
+    size_t l_lk = strlen(n_lk);
     size_t pos = 0;
 
-    while (pos + nlen < len && out->count < YT_MAX_RESULTS) {
-        const char *hit = NULL;
-        for (size_t i = pos; i + nlen <= len; i++) {
-            if (json[i] == '"' && memcmp(json + i, needle, nlen) == 0) {
-                hit = json + i;
+    while (pos < len && out->count < YT_MAX_RESULTS) {
+        int kind = 0; /* 1=videoRenderer, 2=playlistRenderer, 3=lockupViewModel */
+        size_t hit_pos = len;
+        size_t hit_len = 0;
+
+        for (size_t i = pos; i < len; i++) {
+            if (json[i] != '"')
+                continue;
+            if (i + l_vid <= len && memcmp(json + i, n_vid, l_vid) == 0) {
+                kind = 1;
+                hit_pos = i;
+                hit_len = l_vid;
+                break;
+            }
+            if (i + l_pl <= len && memcmp(json + i, n_pl, l_pl) == 0) {
+                kind = 2;
+                hit_pos = i;
+                hit_len = l_pl;
+                break;
+            }
+            if (i + l_lk <= len && memcmp(json + i, n_lk, l_lk) == 0) {
+                kind = 3;
+                hit_pos = i;
+                hit_len = l_lk;
                 break;
             }
         }
-        if (!hit)
+        if (kind == 0)
             break;
-        size_t p = (size_t)(hit - json) + nlen;
-        p = skip_ws(json, p, len);
+
+        size_t p = skip_ws(json, hit_pos + hit_len, len);
         if (p >= len || json[p] != ':') {
             pos = p;
             continue;
@@ -408,41 +451,160 @@ void yt_parse_search_json(const char *json, size_t len, YtSearchResult *out)
         pos = obj_end;
 
         size_t vs = 0, ve = 0;
-        char vid[16] = {0};
-        if (!json_obj_get(json, p, obj_end, "videoId", &vs, &ve) ||
-            !read_json_str_copy(json, vs, ve, vid, sizeof vid) || strlen(vid) != 11)
-            continue;
+        if (kind == 1) {
+            char vid[16] = {0};
+            if (!json_obj_get(json, p, obj_end, "videoId", &vs, &ve) ||
+                !read_json_str_copy(json, vs, ve, vid, sizeof vid) || strlen(vid) != 11)
+                continue;
 
-        bool dup = false;
-        for (int i = 0; i < out->count; i++) {
-            if (strcmp(out->items[i].video_id, vid) == 0) {
-                dup = true;
-                break;
+            bool dup = false;
+            for (int i = 0; i < out->count; i++) {
+                if (!out->items[i].is_playlist && strcmp(out->items[i].video_id, vid) == 0) {
+                    dup = true;
+                    break;
+                }
             }
+            if (dup)
+                continue;
+
+            YtSearchItem *it = &out->items[out->count];
+            memset(it, 0, sizeof *it);
+            snprintf(it->video_id, sizeof it->video_id, "%s", vid);
+
+            if (json_obj_get(json, p, obj_end, "title", &vs, &ve))
+                yt_extract_text_obj(json, vs, ve, it->title, sizeof it->title);
+            if (!it->title[0])
+                snprintf(it->title, sizeof it->title, "%s", vid);
+
+            if (json_obj_get(json, p, obj_end, "ownerText", &vs, &ve))
+                yt_extract_text_obj(json, vs, ve, it->author, sizeof it->author);
+            else if (json_obj_get(json, p, obj_end, "longBylineText", &vs, &ve))
+                yt_extract_text_obj(json, vs, ve, it->author, sizeof it->author);
+
+            if (json_obj_get(json, p, obj_end, "lengthText", &vs, &ve))
+                yt_extract_text_obj(json, vs, ve, it->duration, sizeof it->duration);
+            else
+                snprintf(it->duration, sizeof it->duration, "LIVE");
+
+            out->count++;
+        } else if (kind == 2) {
+            char pid[64] = {0};
+            if (!json_obj_get(json, p, obj_end, "playlistId", &vs, &ve) ||
+                !read_json_str_copy(json, vs, ve, pid, sizeof pid) || !looks_like_playlist_id(pid) ||
+                has_dup_playlist(out, pid))
+                continue;
+
+            YtSearchItem *it = &out->items[out->count];
+            memset(it, 0, sizeof *it);
+            it->is_playlist = true;
+            snprintf(it->playlist_id, sizeof it->playlist_id, "%s", pid);
+
+            if (json_obj_get(json, p, obj_end, "title", &vs, &ve))
+                yt_extract_text_obj(json, vs, ve, it->title, sizeof it->title);
+            if (!it->title[0])
+                snprintf(it->title, sizeof it->title, "%s", pid);
+
+            if (json_obj_get(json, p, obj_end, "longBylineText", &vs, &ve))
+                yt_extract_text_obj(json, vs, ve, it->author, sizeof it->author);
+            else if (json_obj_get(json, p, obj_end, "shortBylineText", &vs, &ve))
+                yt_extract_text_obj(json, vs, ve, it->author, sizeof it->author);
+
+            char vcnt[16] = {0};
+            if (json_obj_get(json, p, obj_end, "videoCount", &vs, &ve) &&
+                read_json_str_copy(json, vs, ve, vcnt, sizeof vcnt) && vcnt[0])
+                snprintf(it->duration, sizeof it->duration, "%s vid", vcnt);
+            else
+                snprintf(it->duration, sizeof it->duration, "LIST");
+
+            out->count++;
+        } else if (kind == 3) {
+            /* 2026 YouTube WEB search playlists use lockupViewModel */
+            char ctype[48] = {0};
+            if (json_obj_get(json, p, obj_end, "contentType", &vs, &ve))
+                read_json_str_copy(json, vs, ve, ctype, sizeof ctype);
+            bool is_pl_type = (strcmp(ctype, "LOCKUP_CONTENT_TYPE_PLAYLIST") == 0 ||
+                               strcmp(ctype, "LOCKUP_CONTENT_TYPE_ALBUM") == 0);
+            char pid[64] = {0};
+            if (!json_obj_get(json, p, obj_end, "contentId", &vs, &ve) ||
+                !read_json_str_copy(json, vs, ve, pid, sizeof pid))
+                continue;
+            if (!is_pl_type && !looks_like_playlist_id(pid))
+                continue;
+            if (!looks_like_playlist_id(pid) || has_dup_playlist(out, pid))
+                continue;
+
+            YtSearchItem *it = &out->items[out->count];
+            memset(it, 0, sizeof *it);
+            it->is_playlist = true;
+            snprintf(it->playlist_id, sizeof it->playlist_id, "%s", pid);
+
+            size_t ms = 0, me = 0;
+            if (json_obj_get(json, p, obj_end, "metadata", &ms, &me)) {
+                size_t ls = 0, le = 0;
+                if (json_obj_get(json, ms, me, "lockupMetadataViewModel", &ls, &le)) {
+                    size_t ts = 0, te = 0;
+                    if (json_obj_get(json, ls, le, "title", &ts, &te)) {
+                        size_t cs = 0, ce = 0;
+                        if (json_obj_get(json, ts, te, "content", &cs, &ce))
+                            read_json_str_copy(json, cs, ce, it->title, sizeof it->title);
+                    }
+                    size_t m2s = 0, m2e = 0;
+                    if (json_obj_get(json, ls, le, "metadata", &m2s, &m2e)) {
+                        size_t cms = 0, cme = 0;
+                        if (json_obj_get(json, m2s, m2e, "contentMetadataViewModel", &cms, &cme)) {
+                            size_t rs = 0, re = 0;
+                            if (json_obj_get(json, cms, cme, "metadataRows", &rs, &re)) {
+                                size_t rp = skip_ws(json, rs, re);
+                                if (rp < re && json[rp] == '[') {
+                                    rp = skip_ws(json, rp + 1, re);
+                                    size_t row_end = skip_json_val(json, rp, re);
+                                    size_t ps = 0, pe = 0;
+                                    if (row_end && json_obj_get(json, rp, row_end, "metadataParts", &ps, &pe)) {
+                                        size_t pp = skip_ws(json, ps, pe);
+                                        if (pp < pe && json[pp] == '[') {
+                                            pp = skip_ws(json, pp + 1, pe);
+                                            size_t part_end = skip_json_val(json, pp, pe);
+                                            size_t txs = 0, txe = 0, cs = 0, ce = 0;
+                                            if (part_end && json_obj_get(json, pp, part_end, "text", &txs, &txe) &&
+                                                json_obj_get(json, txs, txe, "content", &cs, &ce)) {
+                                                read_json_str_copy(json, cs, ce, it->author, sizeof it->author);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!it->title[0])
+                snprintf(it->title, sizeof it->title, "%s", pid);
+
+            /* Try extracting video count badge (e.g. "24 videos") from contentImage */
+            const char *tkey = "\"text\"";
+            size_t tkl = strlen(tkey);
+            for (size_t i = p; i + tkl < obj_end; i++) {
+                if (json[i] == '"' && memcmp(json + i, tkey, tkl) == 0) {
+                    size_t q = skip_ws(json, i + tkl, obj_end);
+                    if (q < obj_end && json[q] == ':') {
+                        q = skip_ws(json, q + 1, obj_end);
+                        char cand[32] = {0};
+                        if (q < obj_end && json[q] == '"' && read_json_str_copy(json, q, obj_end, cand, sizeof cand) &&
+                            cand[0] >= '0' && cand[0] <= '9' && strstr(cand, "video")) {
+                            unsigned long cnt = strtoul(cand, NULL, 10);
+                            if (cnt > 0) {
+                                snprintf(it->duration, sizeof it->duration, "%lu vid", cnt);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!it->duration[0])
+                snprintf(it->duration, sizeof it->duration, "LIST");
+
+            out->count++;
         }
-        if (dup)
-            continue;
-
-        YtSearchItem *it = &out->items[out->count];
-        memset(it, 0, sizeof *it);
-        snprintf(it->video_id, sizeof it->video_id, "%s", vid);
-
-        if (json_obj_get(json, p, obj_end, "title", &vs, &ve))
-            yt_extract_text_obj(json, vs, ve, it->title, sizeof it->title);
-        if (!it->title[0])
-            snprintf(it->title, sizeof it->title, "%s", vid);
-
-        if (json_obj_get(json, p, obj_end, "ownerText", &vs, &ve))
-            yt_extract_text_obj(json, vs, ve, it->author, sizeof it->author);
-        else if (json_obj_get(json, p, obj_end, "longBylineText", &vs, &ve))
-            yt_extract_text_obj(json, vs, ve, it->author, sizeof it->author);
-
-        if (json_obj_get(json, p, obj_end, "lengthText", &vs, &ve))
-            yt_extract_text_obj(json, vs, ve, it->duration, sizeof it->duration);
-        else
-            snprintf(it->duration, sizeof it->duration, "LIVE");
-
-        out->count++;
     }
 
     if (out->count == 0) {
