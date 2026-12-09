@@ -670,8 +670,10 @@ static void extract_continuation_token(const char *json, size_t len, char *out, 
         size_t ts = 0, te = 0;
         if (json_obj_get(json, p, oend, "token", &ts, &te)) {
             char tok[512] = {0};
-            if (read_json_str_copy(json, ts, te, tok, sizeof tok) && tok[0])
+            if (read_json_str_copy(json, ts, te, tok, sizeof tok) && tok[0]) {
                 snprintf(out, cap, "%s", tok);
+                break;
+            }
         }
     }
 }
