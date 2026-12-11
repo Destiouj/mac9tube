@@ -1376,21 +1376,20 @@ static bool start_player_android(YtClient *yt, const char *video_id)
                       "21.26.364", body, (size_t)n);
 }
 
-static bool start_player_android_vr(YtClient *yt, const char *video_id)
+static bool start_player_ios_opus(YtClient *yt, const char *video_id)
 {
     yt->op = YT_OP_PLAYER_ANDROID_VR;
     yt->fallback_to_ios = true;
-    char body[640];
+    char body[512];
     int n = snprintf(body, sizeof body,
-                     "{\"videoId\":\"%s\",\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\","
-                     "\"clientVersion\":\"1.61.48\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\","
-                     "\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\","
-                     "\"gl\":\"US\"}}}",
+                     "{\"videoId\":\"%s\",\"context\":{\"client\":{\"clientName\":\"IOS\","
+                     "\"clientVersion\":\"20.10.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\","
+                     "\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}}}",
                      video_id);
     if (n <= 0 || (size_t)n >= sizeof body)
         return false;
-    return start_post(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_ANDROID_VR_UA, "28",
-                      "1.61.48", body, (size_t)n);
+    return start_post(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_IOS_OPUS_UA, "5",
+                      "20.10.4", body, (size_t)n);
 }
 
 bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360, bool prefer_opus, YtPlayerDoneFn cb,
@@ -1403,7 +1402,7 @@ bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360
     yt->cb_ctx = ctx;
     snprintf(yt->req_vid, sizeof yt->req_vid, "%s", video_id);
 
-    bool ok = prefer_opus ? start_player_android_vr(yt, video_id)
+    bool ok = prefer_opus ? start_player_ios_opus(yt, video_id)
                           : (prefer_muxed_360 ? start_player_android(yt, video_id) : start_player_ios(yt, video_id));
     if (!ok) {
         yt_client_cancel(yt);
@@ -1456,7 +1455,7 @@ void yt_client_idle(YtClient *yt)
         au_buf_free(&resp);
         if (usable) {
             snprintf(info.stream_ua, sizeof info.stream_ua, "%s",
-                     op == YT_OP_PLAYER_ANDROID_VR ? YT_ANDROID_VR_UA : YT_ANDROID_UA);
+                     op == YT_OP_PLAYER_ANDROID_VR ? YT_IOS_OPUS_UA : YT_ANDROID_UA);
             yt->player_cb = NULL;
             yt->cb_ctx = NULL;
             if (pcb)
