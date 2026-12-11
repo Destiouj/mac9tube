@@ -685,6 +685,47 @@ static void on_prefs_changed(void)
         qt_stream_set_fullscreen(g_app.qt, g_app.prefs.play_fullscreen);
 }
 
+static void on_ext_play(int item_idx, bool load_all)
+{
+    int total = prefs_ext_count();
+    if (item_idx < 0 || item_idx >= total)
+        return;
+    if (load_all) {
+        memset(&g_app.results, 0, sizeof g_app.results);
+        g_app.results.ok = true;
+        g_app.results.is_playlist = true;
+        int n = total > YT_MAX_RESULTS ? YT_MAX_RESULTS : total;
+        for (int i = 0; i < n; i++) {
+            char ep[12], title[80], artist[64], vid[16];
+            prefs_ext_get(i, ep, sizeof ep, title, sizeof title, artist, sizeof artist, vid, sizeof vid);
+            YtSearchItem *it = &g_app.results.items[i];
+            snprintf(it->video_id, sizeof it->video_id, "%s", vid);
+            snprintf(it->title, sizeof it->title, "%s - %s", ep, title);
+            snprintf(it->author, sizeof it->author, "%s", artist);
+            snprintf(it->duration, sizeof it->duration, "%s", ep);
+        }
+        g_app.results.count = n;
+        g_app.selected_idx = item_idx;
+        g_app.playing_idx = -1;
+        g_app.scroll_top = item_idx;
+        update_scrollbar();
+        inval_window_rect(&g_app.list_rect);
+        prefs_win_close();
+        if (g_app.win)
+            SelectWindow(g_app.win);
+        play_track_at(item_idx);
+        return;
+    }
+
+    char ep[12], title[80], artist[64], vid[16];
+    prefs_ext_get(item_idx, ep, sizeof ep, title, sizeof title, artist, sizeof artist, vid, sizeof vid);
+    if (!vid[0])
+        return;
+    char hint[128];
+    snprintf(hint, sizeof hint, "%s - %s", ep, title);
+    start_resolve_video(vid, hint, -1);
+}
+
 static void handle_menu(long choice)
 {
     short menu = (short)((choice >> 16) & 0xFFFF);
@@ -731,7 +772,7 @@ static void handle_menu(long choice)
                 qt_stream_set_fullscreen(g_app.qt, !qt_stream_is_fullscreen(g_app.qt));
             break;
         case kFilePrefs:
-            prefs_win_open(&g_app.prefs, on_prefs_changed);
+            prefs_win_open(&g_app.prefs, on_prefs_changed, on_ext_play);
             break;
         case kFileUpdate:
             updater_check_now();
