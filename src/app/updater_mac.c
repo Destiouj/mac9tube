@@ -12,6 +12,8 @@
 #define GH_API_LATEST_URL "https://api.github.com/repos/" MAC9TUBE_GITHUB_REPO "/releases/latest"
 #define GH_API_LIST_URL "https://api.github.com/repos/" MAC9TUBE_GITHUB_REPO "/releases?per_page=20"
 #define GH_WEB_LATEST_URL "https://github.com/" MAC9TUBE_GITHUB_REPO "/releases/latest"
+#define REC_API_LATEST_URL "https://api.github.com/repos/" RECORDILLA_GITHUB_REPO "/releases/latest"
+#define REC_WEB_LATEST_URL "https://github.com/" RECORDILLA_GITHUB_REPO "/releases/latest"
 #define MAX_API_JSON (256u * 1024u)
 #define MAX_VER_LIST 16
 
@@ -24,6 +26,7 @@ static struct {
 
     UpState state;
     bool silent;
+    bool install_rec; /* true = installing companion Recordilla ('RCDL') app */
     bool cleanup_old_pending;
     unsigned long cleanup_after_tick;
 
@@ -50,6 +53,7 @@ static struct {
     /* Deferred actions run safely in updater_idle() */
     bool pending_fallback_web;
     bool pending_prompt;
+    bool pending_start_dl;
     bool pending_uptodate;
     bool pending_ver_list;
     bool pending_apply;
@@ -193,8 +197,10 @@ static void cancel_transfer(void)
     au_buf_init(&U.api_buf);
     close_staging(true);
     U.state = UP_IDLE;
+    U.install_rec = false;
     U.pending_fallback_web = false;
     U.pending_prompt = false;
+    U.pending_start_dl = false;
     U.pending_uptodate = false;
     U.pending_apply = false;
     U.pending_fail = false;
@@ -221,7 +227,8 @@ static void open_prog_win(const char *ver)
         top = 44;
     Rect wr = {top, left, (short)(top + wh), (short)(left + ww)};
     char title[64];
-    snprintf(title, sizeof title, "Updating Mac9Tube %s", ver ? ver : "");
+    snprintf(title, sizeof title, "%s %s", U.install_rec ? "Installing Recordilla" : "Updating Mac9Tube",
+             ver ? ver : "");
     Str255 pt;
     to_pstr(title, pt);
 
@@ -343,13 +350,16 @@ static void api_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
     }
     UpRelease rel;
     if (!updater_parse_github_release(U.api_buf.data, U.api_buf.len, &rel)) {
-        snprintf(U.err_msg, sizeof U.err_msg, "No Mac9Tube .app.bin found in latest GitHub release.");
+        snprintf(U.err_msg, sizeof U.err_msg, "No %s .app.bin found in latest GitHub release.",
+                 U.install_rec ? "Recordilla" : "Mac9Tube");
         U.pending_fail = true;
         return;
     }
     U.latest = rel;
     U.state = UP_IDLE;
-    if (updater_compare_ver(rel.version, MAC9TUBE_VERSION) > 0)
+    if (U.install_rec)
+        U.pending_start_dl = true;
+    else if (updater_compare_ver(rel.version, MAC9TUBE_VERSION) > 0)
         U.pending_prompt = true;
     else
         U.pending_uptodate = true;
@@ -366,14 +376,19 @@ static void web_cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *
     U.xfer = NULL;
     au_http_cancel(t);
     UpRelease rel;
-    if (!updater_parse_redirect_tag(U.web_final_url, &rel)) {
+    bool parsed = U.install_rec
+                      ? updater_parse_redirect_tag_for(U.web_final_url, RECORDILLA_GITHUB_REPO, "Recordilla", &rel)
+                      : updater_parse_redirect_tag(U.web_final_url, &rel);
+    if (!parsed) {
         snprintf(U.err_msg, sizeof U.err_msg, "Could not resolve latest GitHub release (HTTP %d).", r->status);
         U.pending_fail = true;
         return;
     }
     U.latest = rel;
     U.state = UP_IDLE;
-    if (updater_compare_ver(rel.version, MAC9TUBE_VERSION) > 0)
+    if (U.install_rec)
+        U.pending_start_dl = true;
+    else if (updater_compare_ver(rel.version, MAC9TUBE_VERSION) > 0)
         U.pending_prompt = true;
     else
         U.pending_uptodate = true;
@@ -385,7 +400,7 @@ static void web_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
     if (t != U.xfer)
         return;
     U.xfer = NULL;
-    if (U.pending_fail || U.pending_prompt || U.pending_uptodate)
+    if (U.pending_fail || U.pending_prompt || U.pending_start_dl || U.pending_uptodate)
         return;
     snprintf(U.err_msg, sizeof U.err_msg, "Update check failed: %s", au_net_error_name(err));
     U.pending_fail = true;
@@ -399,7 +414,7 @@ static void start_web_check(void)
     U.web_final_url[0] = 0;
 
     AuHttpRequest rq;
-    au_http_request_init(&rq, GH_WEB_LATEST_URL);
+    au_http_request_init(&rq, U.install_rec ? REC_WEB_LATEST_URL : GH_WEB_LATEST_URL);
     rq.dest = AU_DEST_EMPTY;
     rq.mode = AU_MODE_NO_CORS;
     rq.no_cache = true;
@@ -419,18 +434,25 @@ static void start_web_check(void)
     }
 }
 
-static void start_api_check(bool silent)
+static void start_api_check_mode(bool silent, bool install_rec)
 {
-    if (!U.net || U.state != UP_IDLE)
+    if (!U.net)
         return;
+    if (U.state != UP_IDLE) {
+        if (install_rec && U.silent)
+            cancel_transfer();
+        else
+            return;
+    }
     cancel_transfer();
+    U.install_rec = install_rec;
     U.state = UP_CHECK_API;
     U.silent = silent;
     if (!silent)
-        notify_status("Checking GitHub Releases for updates...");
+        notify_status(install_rec ? "Checking GitHub Releases for Recordilla..." : "Checking GitHub Releases for updates...");
 
     AuHttpRequest rq;
-    au_http_request_init(&rq, GH_API_LATEST_URL);
+    au_http_request_init(&rq, install_rec ? REC_API_LATEST_URL : GH_API_LATEST_URL);
     rq.dest = AU_DEST_EMPTY;
     rq.mode = AU_MODE_NO_CORS;
     rq.no_cache = true;
@@ -448,10 +470,13 @@ static void start_api_check(bool silent)
     au_http_request_free(&rq);
     if (!U.xfer) {
         U.state = UP_IDLE;
+        U.install_rec = false;
         if (!silent)
-            show_err("Could not start update check.");
+            show_err(install_rec ? "Could not start Recordilla check." : "Could not start update check.");
     }
 }
+
+static void start_api_check(bool silent) { start_api_check_mode(silent, false); }
 
 /* ---- Streaming MacBinary II HTTPS download & atomic self-replace ---- */
 
@@ -461,16 +486,19 @@ static bool begin_staging(void)
         snprintf(U.err_msg, sizeof U.err_msg, "Could not locate running Mac9Tube application.");
         return false;
     }
-    OSErr err = FSMakeFSSpec(U.app_spec.vRefNum, U.app_spec.parID, (ConstStr255Param) "\pMac9Tube.new", &U.new_spec);
+    const unsigned char *stage_name = U.install_rec ? (const unsigned char *)"\pRecordilla.new"
+                                                    : (const unsigned char *)"\pMac9Tube.new";
+    OSType creator = U.install_rec ? 'RCDL' : 'M9TB';
+    OSErr err = FSMakeFSSpec(U.app_spec.vRefNum, U.app_spec.parID, stage_name, &U.new_spec);
     if (err == noErr)
         FSpDelete(&U.new_spec);
     else if (err != fnfErr) {
-        snprintf(U.err_msg, sizeof U.err_msg, "Could not prepare Mac9Tube.new (err %d).", (int)err);
+        snprintf(U.err_msg, sizeof U.err_msg, "Could not prepare staging file (err %d).", (int)err);
         return false;
     }
-    err = FSpCreate(&U.new_spec, 'M9TB', 'APPL', smSystemScript);
+    err = FSpCreate(&U.new_spec, creator, 'APPL', smSystemScript);
     if (err != noErr) {
-        snprintf(U.err_msg, sizeof U.err_msg, "Could not create Mac9Tube.new (err %d).", (int)err);
+        snprintf(U.err_msg, sizeof U.err_msg, "Could not create staging file (err %d).", (int)err);
         U.new_spec.name[0] = 0;
         return false;
     }
@@ -506,8 +534,10 @@ static bool feed_macbinary(const uint8_t *data, size_t len)
                 snprintf(U.err_msg, sizeof U.err_msg, "Downloaded file failed MacBinary II CRC check.");
                 return false;
             }
-            if (memcmp(h + 65, "APPL", 4) != 0 || memcmp(h + 69, "M9TB", 4) != 0) {
-                snprintf(U.err_msg, sizeof U.err_msg, "Downloaded file is not a Mac9Tube application.");
+            const char *want_cr = U.install_rec ? "RCDL" : "M9TB";
+            if (memcmp(h + 65, "APPL", 4) != 0 || memcmp(h + 69, want_cr, 4) != 0) {
+                snprintf(U.err_msg, sizeof U.err_msg, "Downloaded file is not a %s application.",
+                         U.install_rec ? "Recordilla" : "Mac9Tube");
                 return false;
             }
             U.mb_dlen = rd32_be(h + 83);
@@ -611,10 +641,12 @@ static void dl_cb_data(void *ctx, AuHttpTransfer *t, const void *data, size_t le
             unsigned long pct = (unsigned long)(((uint64_t)U.dl_received * 100ull) / U.dl_total);
             if (pct > 100ul)
                 pct = 100ul;
-            snprintf(msg, sizeof msg, "Downloading Mac9Tube %s: %lu / %lu KB (%lu%%)", U.latest.version,
+            snprintf(msg, sizeof msg, "Downloading %s %s: %lu / %lu KB (%lu%%)",
+                     U.install_rec ? "Recordilla" : "Mac9Tube", U.latest.version,
                      (unsigned long)kb, (unsigned long)(U.dl_total / 1024u), pct);
         } else {
-            snprintf(msg, sizeof msg, "Downloading Mac9Tube %s: %lu KB...", U.latest.version, (unsigned long)kb);
+            snprintf(msg, sizeof msg, "Downloading %s %s: %lu KB...",
+                     U.install_rec ? "Recordilla" : "Mac9Tube", U.latest.version, (unsigned long)kb);
         }
         notify_status(msg);
     }
@@ -661,7 +693,8 @@ static void start_download(void)
     U.new_spec.name[0] = 0;
 
     char msg[128];
-    snprintf(msg, sizeof msg, "Downloading Mac9Tube %s (HTTPS)...", U.latest.version);
+    snprintf(msg, sizeof msg, "Downloading %s %s (HTTPS)...", U.install_rec ? "Recordilla" : "Mac9Tube",
+             U.latest.version);
     notify_status(msg);
     open_prog_win(U.latest.version);
 
@@ -729,6 +762,52 @@ static void preserve_size_resource(FSSpec *new_spec)
         CloseResFile(rref);
         UseResFile(saved);
     }
+}
+
+static void apply_recordilla_install(void)
+{
+    notify_status("Installing Recordilla...");
+    close_staging(false);
+
+    FInfo fi;
+    if (FSpGetFInfo(&U.new_spec, &fi) == noErr) {
+        fi.fdType = 'APPL';
+        fi.fdCreator = 'RCDL';
+        fi.fdFlags = (SInt16)(U.mb_flags & ~0x0100u);
+        FSpSetFInfo(&U.new_spec, &fi);
+    }
+
+    FSSpec dst_spec;
+    if (FSMakeFSSpec(U.app_spec.vRefNum, U.app_spec.parID, (ConstStr255Param) "\pRecordilla", &dst_spec) == noErr)
+        FSpDelete(&dst_spec);
+
+    OSErr err = FSpRename(&U.new_spec, (ConstStr255Param) "\pRecordilla");
+    if (err != noErr) {
+        FSpDelete(&U.new_spec);
+        U.new_spec.name[0] = 0;
+        U.state = UP_IDLE;
+        U.install_rec = false;
+        char msg[128];
+        snprintf(msg, sizeof msg, "Could not install Recordilla (err %d).", (int)err);
+        notify_status(msg);
+        show_err(msg);
+        return;
+    }
+
+    FlushVol(NULL, U.app_spec.vRefNum);
+    U.new_spec.name[0] = 0;
+    U.state = UP_IDLE;
+    U.install_rec = false;
+
+    char body[160];
+    snprintf(body, sizeof body, "Recordilla %s was installed beside Mac9Tube.", U.latest.version);
+    notify_status(body);
+    Str255 p1, p2;
+    to_pstr("Recordilla Installed", p1);
+    to_pstr(body, p2);
+    ParamText(p1, p2, (ConstStringPtr) "\p", (ConstStringPtr) "\p");
+    InitCursor();
+    NoteAlert(137, NULL);
 }
 
 static void apply_and_relaunch(void)
@@ -1044,6 +1123,29 @@ void updater_check_now(void)
     start_api_check(false);
 }
 
+void updater_install_recordilla(void)
+{
+    if (!U.net) {
+        show_err("Open Transport networking is unavailable.");
+        return;
+    }
+    start_api_check_mode(false, true);
+}
+
+void updater_prompt_install_recordilla(void)
+{
+    if (!U.net)
+        return;
+    Str255 p1, p2;
+    to_pstr("Recordilla Player Not Found", p1);
+    to_pstr("Recordilla was not detected on this Mac. Download and install the latest Recordilla player beside Mac9Tube?",
+            p2);
+    ParamText(p1, p2, (ConstStringPtr) "\p", (ConstStringPtr) "\p");
+    InitCursor();
+    if (CautionAlert(140, NULL) == 1)
+        updater_install_recordilla();
+}
+
 bool updater_busy(void) { return U.state != UP_IDLE; }
 
 void updater_idle(void)
@@ -1135,10 +1237,19 @@ void updater_idle(void)
         return;
     }
 
+    if (U.pending_start_dl) {
+        U.pending_start_dl = false;
+        start_download();
+        return;
+    }
+
     if (U.pending_apply) {
         U.pending_apply = false;
         close_prog_win();
-        apply_and_relaunch();
+        if (U.install_rec)
+            apply_recordilla_install();
+        else
+            apply_and_relaunch();
         return;
     }
 }

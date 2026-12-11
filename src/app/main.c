@@ -50,7 +50,8 @@ enum {
     kFileInfo = 8,
     kFilePrefs = 10,
     kFileUpdate = 11,
-    kFileQuit = 13,
+    kFileInstallRec = 12,
+    kFileQuit = 14,
 
     kEditCut = 1,
     kEditCopy = 2,
@@ -139,6 +140,8 @@ typedef struct App {
     ControlHandle info_root;
     ControlHandle info_ok;
     unsigned long last_info_tick;
+    bool pending_rec_prompt;
+    unsigned long launch_tick;
 
     QtStream *qt;
     RecPlayer *rec;
@@ -1155,6 +1158,9 @@ static void handle_menu(long choice)
         case kFileUpdate:
             updater_check_now();
             break;
+        case kFileInstallRec:
+            updater_install_recordilla();
+            break;
         case kFileQuit:
             g_app.running = false;
             break;
@@ -1198,6 +1204,8 @@ static void handle_menu(long choice)
             break;
         case kOptRecordilla:
             g_app.prefs.use_recordilla = !g_app.prefs.use_recordilla;
+            if (g_app.prefs.use_recordilla && !rec_ipc_available())
+                updater_prompt_install_recordilla();
             break;
         case kOptLowBwAudio:
             g_app.prefs.low_bw_audio = !g_app.prefs.low_bw_audio;
@@ -1472,6 +1480,8 @@ int main(void)
 
     g_app.running = true;
     g_app.active = true;
+    g_app.launch_tick = TickCount();
+    g_app.pending_rec_prompt = !rec_ipc_available();
     unsigned long last_ctrl_tick = 0;
 
     while (g_app.running) {
@@ -1568,6 +1578,11 @@ int main(void)
         if (g_app.yt)
             yt_client_idle(g_app.yt);
         updater_idle();
+        if (g_app.pending_rec_prompt && (now - g_app.launch_tick) >= 30UL && !prefs_win_is_open() && !g_app.info_win) {
+            g_app.pending_rec_prompt = false;
+            if (!rec_ipc_available())
+                updater_prompt_install_recordilla();
+        }
         if (g_app.info_win && (now - g_app.last_info_tick) >= 60UL) {
             g_app.last_info_tick = now;
             info_win_invalidate();

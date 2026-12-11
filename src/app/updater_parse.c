@@ -251,10 +251,10 @@ int updater_parse_github_releases(const char *json, size_t len, UpRelease *out, 
     return count;
 }
 
-bool updater_parse_redirect_tag(const char *final_url, UpRelease *out)
+bool updater_parse_redirect_tag_for(const char *final_url, const char *repo, const char *asset_prefix, UpRelease *out)
 {
     memset(out, 0, sizeof *out);
-    if (!final_url || !is_https(final_url))
+    if (!final_url || !is_https(final_url) || !repo || !repo[0] || !asset_prefix || !asset_prefix[0])
         return false;
     const char *m = strstr(final_url, "/releases/tag/");
     if (!m)
@@ -273,9 +273,14 @@ bool updater_parse_redirect_tag(const char *final_url, UpRelease *out)
         return false;
     const char *ver = (tbuf[0] == 'v' || tbuf[0] == 'V') ? tbuf + 1 : tbuf;
     snprintf(out->version, sizeof out->version, "%s", ver);
-    snprintf(out->url, sizeof out->url, "https://github.com/%s/releases/download/%s/Mac9Tube-%s.app.bin",
-             MAC9TUBE_GITHUB_REPO, tbuf, ver);
+    snprintf(out->url, sizeof out->url, "https://github.com/%s/releases/download/%s/%s-%s.app.bin", repo, tbuf,
+             asset_prefix, ver);
     snprintf(out->notes, sizeof out->notes, "GitHub Release %s", tbuf);
     out->ok = true;
     return true;
+}
+
+bool updater_parse_redirect_tag(const char *final_url, UpRelease *out)
+{
+    return updater_parse_redirect_tag_for(final_url, MAC9TUBE_GITHUB_REPO, "Mac9Tube", out);
 }

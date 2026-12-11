@@ -51,6 +51,7 @@ resource 'MENU' (129) {
 		"-", noIcon, noKey, noMark, plain;
 		"Preferences...", noIcon, ",", noMark, plain;
 		"Check for Updates...", noIcon, "U", noMark, plain;
+		"Install Recordilla...", noIcon, noKey, noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Quit", noIcon, "Q", noMark, plain
 	}
@@ -201,5 +202,26 @@ resource 'DITL' (139) {
 		{118, 240, 138, 316}, Button { enabled, "Later" };
 		{12, 70, 52, 404}, StaticText { disabled, "^0" };
 		{56, 70, 110, 404}, StaticText { disabled, "^1" }
+	}
+};
+
+/* 140: Recordilla Not Installed prompt (1 = Install, 2 = Later) */
+resource 'ALRT' (140) {
+	{0, 0, 144, 420}, 140,
+	{
+		OK, visible, sound1;
+		OK, visible, sound1;
+		OK, visible, sound1;
+		OK, visible, sound1
+	},
+	alertPositionMainScreen
+};
+
+resource 'DITL' (140) {
+	{
+		{110, 326, 130, 404}, Button { enabled, "Install" };
+		{110, 240, 130, 316}, Button { enabled, "Later" };
+		{14, 70, 36, 404}, StaticText { disabled, "^0" };
+		{42, 70, 100, 404}, StaticText { disabled, "^1" }
 	}
 };
