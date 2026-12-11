@@ -282,21 +282,23 @@ static void apply_tab_visibility(void)
     inval_prefs_rect(&r);
 }
 
-static void draw_tab_button(const Rect *r, const char *label, bool active, bool accent)
+static void draw_tab_button(const Rect *r, const char *label, bool active)
 {
-    RGBColor fill_act = {0xEEEE, 0xEEEE, 0xEEEE};
-    RGBColor fill_inact = {0xD4D4, 0xD4D4, 0xD4D4};
+    RGBColor fill_inact = {0xCCCC, 0xCCCC, 0xCCCC};
     RGBColor border = {0x5555, 0x5555, 0x5555};
     RGBColor hi = {0xFFFF, 0xFFFF, 0xFFFF};
-    RGBColor acc = {0xC800, 0x1800, 0x7000};
     RGBColor black = {0x0000, 0x0000, 0x0000};
 
     Rect box = *r;
     if (!active)
         box.top += 2;
 
-    RGBForeColor(active ? &fill_act : &fill_inact);
-    PaintRect(&box);
+    if (active) {
+        EraseRect(&box);
+    } else {
+        RGBForeColor(&fill_inact);
+        PaintRect(&box);
+    }
 
     RGBForeColor(&border);
     MoveTo(box.left, box.bottom);
@@ -315,7 +317,7 @@ static void draw_tab_button(const Rect *r, const char *label, bool active, bool 
     TextFont(0);
     TextSize(12);
     TextFace(active ? bold : 0);
-    RGBForeColor((accent && active) ? &acc : &black);
+    RGBForeColor(&black);
     Str255 ps;
     to_pstr(label, ps);
     short tw = StringWidth(ps);
@@ -328,11 +330,10 @@ static void draw_tab_button(const Rect *r, const char *label, bool active, bool 
 static void draw_ext_list(void)
 {
     RGBColor white = {0xFFFF, 0xFFFF, 0xFFFF};
-    RGBColor alt = {0xFBF0, 0xF2F0, 0xF7F0};
-    RGBColor sel_bg = {0xC800, 0x1800, 0x7000};
+    RGBColor sel_bg = {0x3333, 0x6666, 0xBBBB};
     RGBColor border = {0x6666, 0x6666, 0x6666};
     RGBColor black = {0x0000, 0x0000, 0x0000};
-    RGBColor dim = {0x6060, 0x6060, 0x6060};
+    RGBColor dim = {0x6666, 0x6666, 0x6666};
 
     RGBForeColor(&white);
     PaintRect(&PW.ext_body_rect);
@@ -360,38 +361,32 @@ static void draw_ext_list(void)
         if (sel) {
             RGBForeColor(&sel_bg);
             PaintRect(&rr);
-        } else if ((idx & 1) != 0) {
-            RGBForeColor(&alt);
-            PaintRect(&rr);
         }
 
         short baseline = (short)(rr.top + 13);
 
-        char art_short[26];
+        char art_short[24];
         snprintf(art_short, sizeof art_short, "%s", artist);
         Str255 pa;
         to_pstr(art_short, pa);
         short aw = StringWidth(pa);
         short ax = (short)(rr.right - aw - 6);
-        if (ax < rr.left + 160)
-            ax = (short)(rr.left + 160);
+        if (ax < rr.left + 180)
+            ax = (short)(rr.left + 180);
 
-        char left_txt[96];
-        snprintf(left_txt, sizeof left_txt, "%s  %s", ep, title);
         Str255 pt;
-        to_pstr(left_txt, pt);
+        to_pstr(title, pt);
         short max_lw = (short)(ax - rr.left - 10);
         while (pt[0] > 3 && StringWidth(pt) > max_lw) {
             pt[0]--;
             pt[pt[0]] = '.';
         }
 
-        TextFace(sel ? bold : 0);
+        TextFace(0);
         RGBForeColor(sel ? &white : &black);
         MoveTo((short)(rr.left + 6), baseline);
         DrawString(pt);
 
-        TextFace(0);
         RGBForeColor(sel ? &white : &dim);
         MoveTo(ax, baseline);
         DrawString(pa);
@@ -407,13 +402,9 @@ static void draw_prefs_window(void)
     GetWindowPortBounds(PW.win, &bounds);
     EraseRect(&bounds);
 
-    RGBColor panel_bg = {0xEEEE, 0xEEEE, 0xEEEE};
     RGBColor border = {0x5555, 0x5555, 0x5555};
     RGBColor hi = {0xFFFF, 0xFFFF, 0xFFFF};
-    RGBColor acc = {0xC800, 0x1800, 0x7000};
 
-    RGBForeColor(&panel_bg);
-    PaintRect(&PW.panel_rect);
     RGBForeColor(&border);
     FrameRect(&PW.panel_rect);
     RGBForeColor(&hi);
@@ -421,19 +412,16 @@ static void draw_prefs_window(void)
     LineTo((short)(PW.panel_rect.left + 1), (short)(PW.panel_rect.top + 1));
     LineTo((short)(PW.panel_rect.right - 2), (short)(PW.panel_rect.top + 1));
 
-    draw_tab_button(&PW.tab_gen_rect, "General", PW.active_tab == 0, false);
+    draw_tab_button(&PW.tab_gen_rect, "General", PW.active_tab == 0);
     if (PW.ext_unlocked) {
         char tab_lbl[32];
         prefs_ext_str(kExtTab, sizeof kExtTab, 0x33u, tab_lbl, sizeof tab_lbl);
-        draw_tab_button(&PW.tab_ext_rect, tab_lbl, PW.active_tab == 1, true);
+        draw_tab_button(&PW.tab_ext_rect, tab_lbl, PW.active_tab == 1);
     }
 
     const Rect *act = (PW.active_tab == 1 && PW.ext_unlocked) ? &PW.tab_ext_rect : &PW.tab_gen_rect;
-    RGBForeColor(&panel_bg);
-    MoveTo((short)(act->left + 1), PW.panel_rect.top);
-    LineTo((short)(act->right - 1), PW.panel_rect.top);
-    MoveTo((short)(act->left + 1), (short)(PW.panel_rect.top + 1));
-    LineTo((short)(act->right - 1), (short)(PW.panel_rect.top + 1));
+    Rect gap = {PW.panel_rect.top, (short)(act->left + 1), (short)(PW.panel_rect.top + 2), (short)(act->right - 1)};
+    EraseRect(&gap);
 
     if (PW.active_tab == 1 && PW.ext_unlocked) {
         char hdr[96];
@@ -442,12 +430,10 @@ static void draw_prefs_window(void)
         to_pstr(hdr, ph);
         TextFont(3);
         TextSize(10);
-        TextFace(bold);
-        RGBForeColor(&acc);
-        MoveTo((short)(PW.ext_list_rect.left + 2), 48);
-        DrawString(ph);
         TextFace(0);
         ForeColor(blackColor);
+        MoveTo((short)(PW.ext_list_rect.left + 2), 48);
+        DrawString(ph);
         draw_ext_list();
     }
 
@@ -584,7 +570,7 @@ void prefs_win_open(Mac9Prefs *prefs, void (*on_changed)(void), PrefsExtPlayFn o
     Str255 pbtn;
     prefs_ext_str(kExtBtn, sizeof kExtBtn, 0x21u, btn_lbl, sizeof btn_lbl);
     to_pstr(btn_lbl, pbtn);
-    Rect r_trig = {244, 24, 264, 108};
+    Rect r_trig = {244, 24, 264, 52};
     PW.btn_ext_trig = NewControl(PW.win, &r_trig, pbtn, true, 0, 0, 0, kAuControlPushButtonProc, 0);
     EmbedControl(PW.btn_ext_trig, PW.root);
 
@@ -754,13 +740,17 @@ bool prefs_win_handle_event(EventRecord *ev)
                 }
                 if (HandleControlClick(c, pt, ev->modifiers, (ControlActionUPP)-1)) {
                     if (c == PW.btn_ext_trig) {
-                        SysBeep(1);
-                        PW.ext_unlocked = true;
+                        PW.ext_unlocked = !PW.ext_unlocked;
                         if (PW.prefs) {
-                            PW.prefs->ext_tab = true;
+                            PW.prefs->ext_tab = PW.ext_unlocked;
                             prefs_save(PW.prefs);
                         }
-                        PW.active_tab = 1;
+                        if (PW.ext_unlocked) {
+                            SysBeep(1);
+                            PW.active_tab = 1;
+                        } else {
+                            PW.active_tab = 0;
+                        }
                         apply_tab_visibility();
                         SetPort(saved);
                         return true;
