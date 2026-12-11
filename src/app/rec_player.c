@@ -414,6 +414,8 @@ static void draw_ctrl_bar(RecPlayer *p)
             uint64_t cur_byte = 0;
             if (p->v_demux.video.present && p->v_idx < p->v_demux.video.sample_count)
                 cur_byte = p->v_demux.video.samples[p->v_idx].offset;
+            else if (p->aud_is_webm && p->w_demux.ok)
+                cur_byte = p->w_demux.cur_off;
             else if (p->a_demux.audio.present && p->a_idx < p->a_demux.audio.sample_count)
                 cur_byte = p->a_demux.audio.samples[p->a_idx].offset;
             size_t ahead = stream_buf_buffered_ahead(ref_sb, cur_byte);
@@ -780,7 +782,7 @@ static void step_probe_dash(RecPlayer *p)
         }
     }
 
-    if ((!p->a_sb || p->a_demux.ok) && (!p->v_sb || p->v_demux.ok))
+    if ((!p->a_sb || p->a_demux.ok || p->w_demux.ok) && (!p->v_sb || p->v_demux.ok))
         start_decoders(p);
 }
 
