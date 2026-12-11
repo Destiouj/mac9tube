@@ -457,8 +457,9 @@ static void start_resolve_video(const char *vid, const char *hint_title, int idx
     snprintf(msg, sizeof msg, "Loading %s...", g_app.now_title);
     set_banner(msg);
 
-    bool prefer_muxed_360 = (g_app.want_video && g_app.prefs.video_res == 360) || g_app.prefs.low_bw_audio;
-    if (!yt_client_resolve(g_app.yt, vid, prefer_muxed_360, on_player_resolved, NULL))
+    bool prefer_opus = g_app.prefs.low_bw_audio && g_app.prefs.use_recordilla;
+    bool prefer_muxed_360 = !prefer_opus && g_app.want_video && g_app.prefs.video_res == 360;
+    if (!yt_client_resolve(g_app.yt, vid, prefer_muxed_360, prefer_opus, on_player_resolved, NULL))
         set_banner("Could not start request.");
     sync_menus();
 }

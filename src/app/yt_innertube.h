@@ -12,6 +12,9 @@
 
 #define YT_IOS_UA "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 #define YT_ANDROID_UA "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
+#define YT_ANDROID_VR_UA                                                                                              \
+    "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) " \
+    "gzip"
 #define YT_MAX_RESULTS 500
 #define YT_MAX_VID_FORMATS 6
 
@@ -107,10 +110,12 @@ bool yt_client_search(YtClient *yt, const char *query, YtSearchDoneFn cb, void *
 /* Starts an async YouTube playlist lookup (WEB Innertube browse). */
 bool yt_client_playlist(YtClient *yt, const char *playlist_id, YtSearchDoneFn cb, void *ctx);
 
-/* Starts an async YouTube player lookup. When prefer_muxed_360 is true, tries
- * ANDROID (progressive muxed 360p itag 18) first and automatically falls back
- * to IOS_PRODUCER if unavailable. */
-bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360, YtPlayerDoneFn cb, void *ctx);
+/* Starts an async YouTube player lookup. When prefer_opus is true, tries
+ * ANDROID_VR (direct WebM Opus itag 249/251 + H.264 DASH) first; when
+ * prefer_muxed_360 is true, tries ANDROID (progressive muxed 360p itag 18)
+ * first; both fall back cleanly to IOS_PRODUCER if unavailable. */
+bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360, bool prefer_opus, YtPlayerDoneFn cb,
+                       void *ctx);
 
 /* Call once per event-loop turn to fire deferred completion callbacks safely
  * outside au_net_pump(). */

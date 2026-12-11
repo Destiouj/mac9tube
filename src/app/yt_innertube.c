@@ -1118,7 +1118,14 @@ void yt_parse_player_json(const char *video_id, const char *json, size_t len, Yt
 
 /* ---- Async HTTP client ---- */
 
-typedef enum { YT_OP_NONE = 0, YT_OP_SEARCH, YT_OP_PLAYLIST, YT_OP_PLAYER_ANDROID, YT_OP_PLAYER_IOS } YtOpKind;
+typedef enum {
+    YT_OP_NONE = 0,
+    YT_OP_SEARCH,
+    YT_OP_PLAYLIST,
+    YT_OP_PLAYER_ANDROID,
+    YT_OP_PLAYER_ANDROID_VR,
+    YT_OP_PLAYER_IOS
+} YtOpKind;
 
 struct YtClient {
     AuNet *net;
@@ -1369,7 +1376,25 @@ static bool start_player_android(YtClient *yt, const char *video_id)
                       "21.26.364", body, (size_t)n);
 }
 
-bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360, YtPlayerDoneFn cb, void *ctx)
+static bool start_player_android_vr(YtClient *yt, const char *video_id)
+{
+    yt->op = YT_OP_PLAYER_ANDROID_VR;
+    yt->fallback_to_ios = true;
+    char body[640];
+    int n = snprintf(body, sizeof body,
+                     "{\"videoId\":\"%s\",\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\","
+                     "\"clientVersion\":\"1.61.48\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\","
+                     "\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\","
+                     "\"gl\":\"US\"}}}",
+                     video_id);
+    if (n <= 0 || (size_t)n >= sizeof body)
+        return false;
+    return start_post(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_ANDROID_VR_UA, "28",
+                      "1.61.48", body, (size_t)n);
+}
+
+bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360, bool prefer_opus, YtPlayerDoneFn cb,
+                       void *ctx)
 {
     if (!yt || !yt->net || !video_id || strlen(video_id) != 11)
         return false;
@@ -1378,7 +1403,8 @@ bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360
     yt->cb_ctx = ctx;
     snprintf(yt->req_vid, sizeof yt->req_vid, "%s", video_id);
 
-    bool ok = prefer_muxed_360 ? start_player_android(yt, video_id) : start_player_ios(yt, video_id);
+    bool ok = prefer_opus ? start_player_android_vr(yt, video_id)
+                          : (prefer_muxed_360 ? start_player_android(yt, video_id) : start_player_ios(yt, video_id));
     if (!ok) {
         yt_client_cancel(yt);
         return false;
@@ -1410,21 +1436,27 @@ void yt_client_idle(YtClient *yt)
     yt->pending_fail = false;
     yt->err_msg[0] = 0;
 
-    if (op == YT_OP_PLAYER_ANDROID && can_fb) {
-        /* Check if ANDROID returned a usable muxed 360p itag 18 stream; if not
-         * (e.g. LOGIN_REQUIRED on music tracks), fall back cleanly to IOS_PRODUCER. */
+    if ((op == YT_OP_PLAYER_ANDROID || op == YT_OP_PLAYER_ANDROID_VR) && can_fb) {
+        /* ANDROID -> require muxed 360p itag 18; ANDROID_VR -> require direct WebM Opus.
+         * If unavailable (e.g. LOGIN_REQUIRED), fall back cleanly to IOS_PRODUCER. */
         YtMediaInfo info;
         memset(&info, 0, sizeof info);
-        bool have_muxed = false;
+        bool usable = false;
         if (!failed) {
             yt_parse_player_json(vid, resp.data, resp.len, &info);
-            const YtVideoFmt *vf = yt_media_pick_video(&info, 360);
-            if (info.ok && ((vf && vf->is_muxed && vf->url && vf->url[0]) || (info.opus_url && info.opus_url[0])))
-                have_muxed = true;
+            if (op == YT_OP_PLAYER_ANDROID_VR) {
+                if (info.ok && info.opus_url && info.opus_url[0])
+                    usable = true;
+            } else {
+                const YtVideoFmt *vf = yt_media_pick_video(&info, 360);
+                if (info.ok && vf && vf->is_muxed && vf->url && vf->url[0])
+                    usable = true;
+            }
         }
         au_buf_free(&resp);
-        if (have_muxed) {
-            snprintf(info.stream_ua, sizeof info.stream_ua, "%s", YT_ANDROID_UA);
+        if (usable) {
+            snprintf(info.stream_ua, sizeof info.stream_ua, "%s",
+                     op == YT_OP_PLAYER_ANDROID_VR ? YT_ANDROID_VR_UA : YT_ANDROID_UA);
             yt->player_cb = NULL;
             yt->cb_ctx = NULL;
             if (pcb)
