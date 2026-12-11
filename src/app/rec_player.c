@@ -1528,3 +1528,47 @@ uint32_t rec_player_duration_ms(const RecPlayer *p)
     uint32_t m = dv >= da ? dv : da;
     return m >= dw ? m : dw;
 }
+
+void rec_player_get_codec_info(RecPlayer *p, RecCodecInfo *out)
+{
+    if (!out)
+        return;
+    memset(out, 0, sizeof *out);
+    if (!p || p->state == PS_IDLE || p->state == PS_ERROR)
+        return;
+
+    out->active = true;
+    out->has_video = (p->vdec != NULL) || (p->want_video && p->v_demux.video.present);
+    out->has_audio = (p->adec != NULL) || p->aud_is_webm || p->v_demux.audio.present || p->a_demux.audio.present;
+    out->two_track = p->two_track;
+    out->is_opus = p->aud_is_webm;
+
+    if (p->v_demux.video.present) {
+        out->width = p->v_demux.video.width;
+        out->height = p->v_demux.video.height;
+    }
+    if (p->vdec) {
+        snprintf(out->video_decoder, sizeof out->video_decoder, "H.264 (%s)", vid_dec_backend_name(p->vdec));
+    } else if (out->has_video) {
+        snprintf(out->video_decoder, sizeof out->video_decoder, "H.264");
+    }
+
+    if (p->adec) {
+        out->audio_rate = aud_dec_sample_rate(p->adec);
+        out->audio_channels = (uint16_t)aud_dec_channels(p->adec);
+    } else if (p->aud_is_webm) {
+        out->audio_rate = p->w_demux.sample_rate;
+        out->audio_channels = (uint16_t)p->w_demux.channels;
+    }
+    if (out->has_audio) {
+        snprintf(out->audio_decoder, sizeof out->audio_decoder, "%s",
+                 p->aud_is_webm ? "Opus (libopus)" : "AAC (FAAD2)");
+    }
+
+    if (p->v_sb)
+        out->primary_bytes = stream_buf_total_len(p->v_sb);
+    if (p->a_sb)
+        out->audio_bytes = stream_buf_total_len(p->a_sb);
+    out->duration_ms = rec_player_duration_ms(p);
+    out->position_ms = rec_player_position_ms(p);
+}

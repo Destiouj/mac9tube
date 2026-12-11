@@ -55,8 +55,27 @@ bool rec_player_is_playing(const RecPlayer *p);
 bool rec_player_is_video_active(const RecPlayer *p);
 bool rec_player_needs_net(const RecPlayer *p);
 bool rec_player_consume_finished(RecPlayer *p);
+typedef struct RecCodecInfo {
+    bool active;
+    bool has_video;
+    bool has_audio;
+    bool two_track;
+    bool is_opus;
+    int width;
+    int height;
+    uint32_t audio_rate;
+    uint16_t audio_channels;
+    uint64_t primary_bytes;
+    uint64_t audio_bytes;
+    uint32_t duration_ms;
+    uint32_t position_ms;
+    char video_decoder[32];
+    char audio_decoder[32];
+} RecCodecInfo;
+
 const char *rec_player_status(const RecPlayer *p);
 uint32_t rec_player_position_ms(RecPlayer *p);
 uint32_t rec_player_duration_ms(const RecPlayer *p);
+void rec_player_get_codec_info(RecPlayer *p, RecCodecInfo *out);
 
 #endif

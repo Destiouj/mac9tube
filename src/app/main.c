@@ -47,9 +47,10 @@ enum {
     kFilePrev = 5,
     kFileNext = 6,
     kFileFullscreen = 7,
-    kFilePrefs = 9,
-    kFileUpdate = 10,
-    kFileQuit = 12,
+    kFileInfo = 8,
+    kFilePrefs = 10,
+    kFileUpdate = 11,
+    kFileQuit = 13,
 
     kEditCut = 1,
     kEditCopy = 2,
@@ -70,6 +71,23 @@ enum {
     kOptRecordilla = 13,
     kOptLowBwAudio = 14
 };
+
+typedef struct NowStreamMeta {
+    bool valid;
+    bool used_recordilla;
+    bool want_video;
+    bool is_muxed;
+    bool is_opus;
+    int vid_itag;
+    int aud_itag;
+    int vid_w;
+    int vid_h;
+    uint64_t vid_bytes;
+    uint64_t aud_bytes;
+    uint32_t length_sec;
+    char vid_label[24];
+    char aud_label[24];
+} NowStreamMeta;
 
 typedef struct App {
     bool running;
@@ -115,6 +133,12 @@ typedef struct App {
     char now_title[128];
     char now_author[64];
     char banner_msg[160];
+    NowStreamMeta now_meta;
+
+    WindowPtr info_win;
+    ControlHandle info_root;
+    ControlHandle info_ok;
+    unsigned long last_info_tick;
 
     QtStream *qt;
     RecPlayer *rec;
@@ -293,6 +317,27 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
     uint64_t aud_len = use_opus ? info->opus_len
                                 : ((g_app.prefs.low_bw_audio && info->low_audio_url) ? info->low_audio_len
                                                                                      : info->audio_len);
+    int aud_itag = use_opus ? info->opus_itag
+                            : ((g_app.prefs.low_bw_audio && info->low_audio_url) ? info->low_audio_itag
+                                                                                 : info->audio_itag);
+
+    memset(&g_app.now_meta, 0, sizeof g_app.now_meta);
+    g_app.now_meta.valid = true;
+    g_app.now_meta.used_recordilla = (g_app.prefs.use_recordilla && g_app.rec != NULL);
+    g_app.now_meta.want_video = g_app.want_video && (vf || info->video_url);
+    g_app.now_meta.is_muxed = g_app.now_meta.want_video ? (vf ? vf->is_muxed : info->video_is_muxed) : false;
+    g_app.now_meta.is_opus = use_opus;
+    g_app.now_meta.vid_itag = g_app.now_meta.want_video ? (vf ? vf->itag : info->video_itag) : 0;
+    g_app.now_meta.aud_itag = g_app.now_meta.is_muxed ? g_app.now_meta.vid_itag : aud_itag;
+    g_app.now_meta.vid_w = vf ? vf->width : 0;
+    g_app.now_meta.vid_h = vf ? vf->height : 0;
+    g_app.now_meta.vid_bytes = g_app.now_meta.want_video ? (vf ? vf->len : info->video_len) : 0;
+    g_app.now_meta.aud_bytes = g_app.now_meta.is_muxed ? 0 : aud_len;
+    g_app.now_meta.length_sec = info->length_sec;
+    snprintf(g_app.now_meta.vid_label, sizeof g_app.now_meta.vid_label, "%s",
+             (vf && vf->label[0]) ? vf->label : (info->video_label[0] ? info->video_label : "MP4"));
+    snprintf(g_app.now_meta.aud_label, sizeof g_app.now_meta.aud_label, "%s",
+             use_opus ? "Opus" : ((g_app.prefs.low_bw_audio && info->low_audio_url) ? "HE-AAC 48k" : "AAC-LC 128k"));
     char msg[160];
     if (g_app.prefs.use_recordilla && g_app.rec) {
         RecStreamSpec spec;
@@ -478,13 +523,28 @@ static void trigger_go(void)
     sync_menus();
 }
 
+static void info_win_invalidate(void)
+{
+    if (!g_app.info_win)
+        return;
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)g_app.info_win);
+    Rect r;
+    GetWindowPortBounds(g_app.info_win, &r);
+    InvalRect(&r);
+    SetPort(saved);
+}
+
 static void do_stop(void)
 {
     yt_client_cancel(g_app.yt);
     qt_stream_stop(g_app.qt);
     rec_player_stop(g_app.rec);
+    memset(&g_app.now_meta, 0, sizeof g_app.now_meta);
     set_banner("Stopped.");
     rec_ipc_stop();
+    info_win_invalidate();
     sync_menus();
 }
 
@@ -726,6 +786,317 @@ static void on_ext_play(int item_idx, bool load_all)
     start_resolve_video(vid, hint, -1);
 }
 
+/* ---- Stream / Codec Info Window (Cmd+I) ---- */
+
+static void info_win_close(void)
+{
+    if (!g_app.info_win)
+        return;
+    WindowPtr w = g_app.info_win;
+    g_app.info_win = NULL;
+    g_app.info_root = NULL;
+    g_app.info_ok = NULL;
+    DisposeWindow(w);
+}
+
+static void fmt_bytes_short(uint64_t bytes, char *out, size_t cap)
+{
+    if (bytes >= 1024u * 1024u) {
+        unsigned long mb10 = (unsigned long)((bytes * 10u) / (1024u * 1024u));
+        snprintf(out, cap, "%lu.%lu MB", mb10 / 10u, mb10 % 10u);
+    } else if (bytes > 0) {
+        snprintf(out, cap, "%lu KB", (unsigned long)((bytes + 512u) / 1024u));
+    } else {
+        snprintf(out, cap, "?");
+    }
+}
+
+static void fmt_mmss(uint32_t sec, char *out, size_t cap)
+{
+    unsigned long h = (unsigned long)(sec / 3600u);
+    unsigned long m = (unsigned long)((sec % 3600u) / 60u);
+    unsigned long s = (unsigned long)(sec % 60u);
+    if (h > 0)
+        snprintf(out, cap, "%lu:%02lu:%02lu", h, m, s);
+    else
+        snprintf(out, cap, "%02lu:%02lu", m, s);
+}
+
+static void draw_info_row(short y, const char *label, const char *val, short max_r)
+{
+    Str255 pl, pv;
+    to_pstr(label, pl);
+    to_pstr(val, pv);
+    TextFont(3);
+    TextSize(10);
+    TextFace(bold);
+    MoveTo(14, y);
+    DrawString(pl);
+
+    TextFace(0);
+    short max_w = (short)(max_r - 96);
+    while (pv[0] > 3 && StringWidth(pv) > max_w) {
+        pv[0]--;
+        pv[pv[0]] = '.';
+    }
+    MoveTo(92, y);
+    DrawString(pv);
+}
+
+static void draw_info_win(void)
+{
+    if (!g_app.info_win)
+        return;
+    Rect bounds;
+    GetWindowPortBounds(g_app.info_win, &bounds);
+    EraseRect(&bounds);
+    ForeColor(blackColor);
+
+    RecCodecInfo rc;
+    rec_player_get_codec_info(g_app.rec, &rc);
+    const NowStreamMeta *m = &g_app.now_meta;
+    bool active = m->valid || rc.active;
+
+    if (!active) {
+        TextFont(3);
+        TextSize(10);
+        TextFace(0);
+        MoveTo(18, 56);
+        DrawString((ConstStr255Param) "\pNo active stream.");
+        MoveTo(18, 76);
+        DrawString((ConstStr255Param) "\pStart a track, then press Cmd+I for codec and bitrate info.");
+        DrawControls(g_app.info_win);
+        return;
+    }
+
+    uint32_t dur_sec = (rc.duration_ms >= 1000u) ? (rc.duration_ms / 1000u) : m->length_sec;
+    uint32_t pos_sec = rc.position_ms / 1000u;
+
+    bool has_vid = m->want_video || rc.has_video;
+    bool muxed = m->is_muxed || (has_vid && !rc.two_track && rc.has_audio && rc.audio_bytes == 0 && m->aud_bytes == 0);
+    bool is_opus = rc.active ? rc.is_opus : m->is_opus;
+
+    uint64_t v_bytes = 0, a_bytes = 0;
+    if (has_vid) {
+        v_bytes = rc.primary_bytes > 0 ? rc.primary_bytes : m->vid_bytes;
+        if (!muxed)
+            a_bytes = rc.audio_bytes > 0 ? rc.audio_bytes : m->aud_bytes;
+    } else {
+        a_bytes = rc.primary_bytes > 0 ? rc.primary_bytes : m->aud_bytes;
+    }
+    uint64_t tot_bytes = v_bytes + a_bytes;
+
+    unsigned long v_kbps = (dur_sec > 0 && v_bytes > 0) ? (unsigned long)((v_bytes * 8ULL) / ((uint64_t)dur_sec * 1000ULL)) : 0;
+    unsigned long a_kbps = (dur_sec > 0 && a_bytes > 0) ? (unsigned long)((a_bytes * 8ULL) / ((uint64_t)dur_sec * 1000ULL)) : 0;
+    unsigned long tot_kbps = (dur_sec > 0 && tot_bytes > 0) ? (unsigned long)((tot_bytes * 8ULL) / ((uint64_t)dur_sec * 1000ULL)) : 0;
+
+    char line[160], sz1[32], sz2[32], t1[16], t2[16];
+    short y = 24;
+    short mr = (short)(bounds.right - 14);
+
+    draw_info_row(y, "Title:", g_app.now_title[0] ? g_app.now_title : "-", mr);
+    y += 18;
+    draw_info_row(y, "Channel:", g_app.now_author[0] ? g_app.now_author : "-", mr);
+    y += 18;
+
+    snprintf(line, sizeof line, "%s  (%s)",
+             m->used_recordilla ? "Recordilla (Native)" : "QuickTime 6",
+             !has_vid ? "Audio Only" : (muxed ? "Muxed MP4" : "2-Track DASH"));
+    draw_info_row(y, "Engine:", line, mr);
+    y += 22;
+
+    if (has_vid) {
+        int vw = rc.width > 0 ? rc.width : m->vid_w;
+        int vh = rc.height > 0 ? rc.height : m->vid_h;
+        const char *vdec = rc.video_decoder[0] ? rc.video_decoder : "H.264";
+        if (m->vid_itag > 0 && vw > 0 && vh > 0)
+            snprintf(line, sizeof line, "itag %d - %dx%d %s", m->vid_itag, vw, vh, vdec);
+        else if (vw > 0 && vh > 0)
+            snprintf(line, sizeof line, "%dx%d %s", vw, vh, vdec);
+        else
+            snprintf(line, sizeof line, "%s %s", m->vid_label, vdec);
+        draw_info_row(y, "Video:", line, mr);
+        y += 16;
+
+        fmt_bytes_short(v_bytes, sz1, sizeof sz1);
+        if (v_kbps > 0)
+            snprintf(line, sizeof line, "~%lu kbps  (%s)%s", v_kbps, sz1, muxed ? " [muxed A+V]" : "");
+        else
+            snprintf(line, sizeof line, "%s%s", sz1, muxed ? " [muxed A+V]" : "");
+        draw_info_row(y, "V. Rate:", line, mr);
+        y += 20;
+    } else {
+        draw_info_row(y, "Video:", "None (Audio Only)", mr);
+        y += 20;
+    }
+
+    const char *adec = rc.audio_decoder[0] ? rc.audio_decoder : (is_opus ? "Opus (libopus)" : "AAC");
+    if (rc.audio_rate > 0 && rc.audio_channels > 0) {
+        if (m->aud_itag > 0)
+            snprintf(line, sizeof line, "itag %d - %s %lu Hz %uch", m->aud_itag, adec,
+                     (unsigned long)rc.audio_rate, (unsigned)rc.audio_channels);
+        else
+            snprintf(line, sizeof line, "%s %lu Hz %uch", adec,
+                     (unsigned long)rc.audio_rate, (unsigned)rc.audio_channels);
+    } else if (m->aud_itag > 0) {
+        snprintf(line, sizeof line, "itag %d - %s (%s)", m->aud_itag, adec, m->aud_label);
+    } else {
+        snprintf(line, sizeof line, "%s", adec);
+    }
+    draw_info_row(y, "Audio:", line, mr);
+    y += 16;
+
+    if (!muxed) {
+        fmt_bytes_short(a_bytes, sz2, sizeof sz2);
+        if (a_kbps > 0)
+            snprintf(line, sizeof line, "~%lu kbps  (%s)", a_kbps, sz2);
+        else
+            snprintf(line, sizeof line, "%s", sz2);
+        draw_info_row(y, "A. Rate:", line, mr);
+        y += 20;
+    } else {
+        draw_info_row(y, "A. Rate:", "Included in muxed stream", mr);
+        y += 20;
+    }
+
+    fmt_bytes_short(tot_bytes, sz1, sizeof sz1);
+    if (tot_kbps > 0)
+        snprintf(line, sizeof line, "~%lu kbps  (%s total)", tot_kbps, sz1);
+    else
+        snprintf(line, sizeof line, "%s total", sz1);
+    draw_info_row(y, "Total:", line, mr);
+    y += 18;
+
+    fmt_mmss(pos_sec, t1, sizeof t1);
+    fmt_mmss(dur_sec, t2, sizeof t2);
+    if (dur_sec > 0)
+        snprintf(line, sizeof line, "%s / %s", t1, t2);
+    else
+        snprintf(line, sizeof line, "%s", t1);
+    draw_info_row(y, "Time:", line, mr);
+
+    DrawControls(g_app.info_win);
+}
+
+static void info_win_open(void)
+{
+    if (g_app.info_win) {
+        SelectWindow(g_app.info_win);
+        info_win_invalidate();
+        return;
+    }
+    if (rec_player_is_fullscreen(g_app.rec))
+        rec_player_set_fullscreen(g_app.rec, false);
+    if (qt_stream_is_fullscreen(g_app.qt))
+        qt_stream_set_fullscreen(g_app.qt, false);
+
+    enum { kInfoW = 430, kInfoH = 236 };
+    Rect sr = qd.screenBits.bounds;
+    short left = (short)((sr.left + sr.right - kInfoW) / 2);
+    short top = (short)((sr.top + sr.bottom - kInfoH) / 2);
+    if (top < 44)
+        top = 44;
+    Rect wr = {top, left, (short)(top + kInfoH), (short)(left + kInfoW)};
+
+    g_app.info_win = NewCWindow(NULL, &wr, (ConstStr255Param) "\pStream Info", true, noGrowDocProc, (WindowPtr)-1,
+                                true, 0);
+    if (!g_app.info_win)
+        return;
+
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)g_app.info_win);
+    SetThemeWindowBackground(g_app.info_win, kAuThemeBrushDialogBackgroundActive, true);
+    CreateRootControl(g_app.info_win, &g_app.info_root);
+
+    Rect r_ok = {kInfoH - 34, kInfoW - 92, kInfoH - 14, kInfoW - 14};
+    g_app.info_ok = NewControl(g_app.info_win, &r_ok, (ConstStr255Param) "\pOK", true, 0, 0, 0,
+                               kAuControlPushButtonProc, 0);
+    EmbedControl(g_app.info_ok, g_app.info_root);
+    Boolean yes = true;
+    SetControlData(g_app.info_ok, 0, kAuControlPushButtonDefaultTag, sizeof yes, (Ptr)&yes);
+
+    g_app.last_info_tick = TickCount();
+    draw_info_win();
+    SetPort(saved);
+}
+
+static bool info_win_handle_event(const EventRecord *ev)
+{
+    if (!g_app.info_win || !ev)
+        return false;
+    if (ev->what == updateEvt && (WindowPtr)ev->message == g_app.info_win) {
+        GrafPtr saved;
+        GetPort(&saved);
+        SetPort((GrafPtr)g_app.info_win);
+        BeginUpdate(g_app.info_win);
+        draw_info_win();
+        EndUpdate(g_app.info_win);
+        SetPort(saved);
+        return true;
+    }
+    if (ev->what == activateEvt && (WindowPtr)ev->message == g_app.info_win) {
+        GrafPtr saved;
+        GetPort(&saved);
+        SetPort((GrafPtr)g_app.info_win);
+        if (g_app.info_root) {
+            if (ev->modifiers & activeFlag)
+                ActivateControl(g_app.info_root);
+            else
+                DeactivateControl(g_app.info_root);
+        }
+        SetPort(saved);
+        return true;
+    }
+    if ((ev->what == keyDown || ev->what == autoKey) && FrontWindow() == g_app.info_win) {
+        unsigned char ch = (unsigned char)(ev->message & charCodeMask);
+        if (ch == '\r' || ch == 0x03 || ch == 0x1B ||
+            ((ev->modifiers & cmdKey) && (ch == '.' || ch == 'w' || ch == 'W' || ch == 'i' || ch == 'I'))) {
+            info_win_close();
+            return true;
+        }
+        return true;
+    }
+    if (ev->what == mouseDown) {
+        WindowPtr hw = NULL;
+        short part = FindWindow(ev->where, &hw);
+        if (hw != g_app.info_win)
+            return false;
+        if (FrontWindow() != g_app.info_win) {
+            SelectWindow(g_app.info_win);
+            return true;
+        }
+        if (part == inDrag) {
+            Rect lim = qd.screenBits.bounds;
+            InsetRect(&lim, 4, 4);
+            DragWindow(g_app.info_win, ev->where, &lim);
+            return true;
+        }
+        if (part == inGoAway) {
+            if (TrackGoAway(g_app.info_win, ev->where))
+                info_win_close();
+            return true;
+        }
+        if (part == inContent) {
+            GrafPtr saved;
+            GetPort(&saved);
+            SetPort((GrafPtr)g_app.info_win);
+            Point pt = ev->where;
+            GlobalToLocal(&pt);
+            SInt16 cp = 0;
+            ControlHandle c = FindControlUnderMouse(pt, g_app.info_win, &cp);
+            if (c == g_app.info_ok && cp && HandleControlClick(c, pt, ev->modifiers, (ControlActionUPP)-1)) {
+                SetPort(saved);
+                info_win_close();
+                return true;
+            }
+            SetPort(saved);
+            return true;
+        }
+    }
+    return false;
+}
+
 static void handle_menu(long choice)
 {
     short menu = (short)((choice >> 16) & 0xFFFF);
@@ -770,6 +1141,12 @@ static void handle_menu(long choice)
                 rec_player_set_fullscreen(g_app.rec, !rec_player_is_fullscreen(g_app.rec));
             else
                 qt_stream_set_fullscreen(g_app.qt, !qt_stream_is_fullscreen(g_app.qt));
+            break;
+        case kFileInfo:
+            if (g_app.info_win && FrontWindow() == g_app.info_win)
+                info_win_close();
+            else
+                info_win_open();
             break;
         case kFilePrefs:
             prefs_win_open(&g_app.prefs, on_prefs_changed, on_ext_play);
@@ -1112,7 +1489,7 @@ int main(void)
         if (WaitNextEvent(everyEvent, &ev, (urgent_net || playing) ? 0L : (hot ? 1L : 8L), NULL)) {
             if (g_app.entropy)
                 au_mac_entropy_event(g_app.entropy, &ev);
-            if (!updater_handle_event(&ev) && !prefs_win_handle_event(&ev) &&
+            if (!updater_handle_event(&ev) && !prefs_win_handle_event(&ev) && !info_win_handle_event(&ev) &&
                 !(rec_player_is_fullscreen(g_app.rec) && rec_player_event(g_app.rec, &ev)) &&
                 !(qt_stream_is_fullscreen(g_app.qt) && qt_stream_event(g_app.qt, &ev))) {
                 switch (ev.what) {
@@ -1190,13 +1567,19 @@ int main(void)
         if (g_app.yt)
             yt_client_idle(g_app.yt);
         updater_idle();
-        if (g_app.win && g_app.active && !playing && !prefs_win_is_open() && !qt_stream_is_fullscreen(g_app.qt) &&
-            !rec_player_is_fullscreen(g_app.rec) && (now - last_ctrl_tick) >= 15UL) {
+        if (g_app.info_win && (now - g_app.last_info_tick) >= 60UL) {
+            g_app.last_info_tick = now;
+            info_win_invalidate();
+        }
+        if (g_app.win && g_app.active && !playing && !prefs_win_is_open() && !g_app.info_win &&
+            !qt_stream_is_fullscreen(g_app.qt) && !rec_player_is_fullscreen(g_app.rec) &&
+            (now - last_ctrl_tick) >= 15UL) {
             last_ctrl_tick = now;
             IdleControls(g_app.win);
         }
     }
 
+    info_win_close();
     prefs_win_close();
     updater_shutdown();
     rec_player_free(g_app.rec);

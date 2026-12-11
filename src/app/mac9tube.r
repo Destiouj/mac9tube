@@ -47,6 +47,7 @@ resource 'MENU' (129) {
 		"Previous Track", noIcon, "[", noMark, plain;
 		"Next Track", noIcon, "]", noMark, plain;
 		"Fullscreen", noIcon, "F", noMark, plain;
+		"Stream Info...", noIcon, "I", noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Preferences...", noIcon, ",", noMark, plain;
 		"Check for Updates...", noIcon, "U", noMark, plain;
