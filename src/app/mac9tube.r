@@ -26,7 +26,7 @@ resource 'SIZE' (-1) {
 };
 
 resource 'MBAR' (128) {
-	{ 128, 129, 130, 132 }
+	{ 128, 129, 130, 132, 133 }
 };
 
 resource 'MENU' (128) {
@@ -101,6 +101,33 @@ resource 'MENU' (132) {
 		"Low Bandwidth Audio (Opus)", noIcon, noKey, noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Grid View (Previews)", noIcon, "G", noMark, plain
+	}
+};
+
+/* 133: Debug menu in menu bar */
+resource 'MENU' (133) {
+	133, textMenuProc, allEnabled, enabled, "Debug",
+	{
+		"Show Debug Log...", noIcon, "D", noMark, plain;
+		"Verbose Logging", noIcon, noKey, noMark, plain;
+		"-", noIcon, noKey, noMark, plain;
+		"Network & Memory Snapshot", noIcon, noKey, noMark, plain;
+		"Stream & Player State", noIcon, noKey, noMark, plain;
+		"HTTP Header Tracing", noIcon, noKey, noMark, plain;
+		"-", noIcon, noKey, noMark, plain;
+		"Client: Auto (Default)", noIcon, noKey, noMark, plain;
+		"Client: IOS_PRODUCER (Seek-Safe)", noIcon, noKey, noMark, plain;
+		"Client: IOS 20.10.4 (Opus)", noIcon, noKey, noMark, plain;
+		"Client: ANDROID (360p Muxed)", noIcon, noKey, noMark, plain;
+		"-", noIcon, noKey, noMark, plain;
+		"Retry Stream via IOS_PRODUCER", noIcon, noKey, noMark, plain;
+		"Close Idle Connections", noIcon, noKey, noMark, plain;
+		"Clear DNS Cache", noIcon, noKey, noMark, plain;
+		"Clear Thumbnail Cache", noIcon, noKey, noMark, plain;
+		"-", noIcon, noKey, noMark, plain;
+		"Copy Debug Report", noIcon, noKey, noMark, plain;
+		"Save Debug Log...", noIcon, noKey, noMark, plain;
+		"Clear Debug Log", noIcon, noKey, noMark, plain
 	}
 };
 

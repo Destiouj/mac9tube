@@ -1,5 +1,6 @@
 /* Recordilla native Mac OS 9 A/V player engine (Zero QuickTime 6, Zero Loopback). */
 #include "rec_player.h"
+#include "debug_log.h"
 
 #include "core/core.h"
 #include "media/aud_dec.h"
@@ -48,6 +49,10 @@ struct RecPlayer {
     int32_t seek_aud_target_ms;
     bool seek_wait_video;
     unsigned long seek_wait_tick;
+    uint32_t initial_seek_ms;
+    uint32_t last_seek_target_ms;
+    bool err_403_pending;
+    uint32_t err_403_resume_ms;
     uint16_t volume;
 
     /* Streams & demuxers */
@@ -588,26 +593,32 @@ static bool start_decoders(RecPlayer *p)
     p->last_paint_tick = p->vclock_start_tick;
     p->last_bar_tick = p->vclock_start_tick;
 
-    /* Seek streams to first media byte offset (skipping past moov/sidx/header) */
-    if (p->aud_is_webm) {
-        StreamBuf *asb = p->a_sb ? p->a_sb : p->v_sb;
-        if (asb && p->w_demux.first_cluster_off > 0)
-            stream_buf_seek(asb, p->w_demux.first_cluster_off);
-    }
-    if (p->v_demux.ok && !p->v_demux.fragmented && p->v_sb) {
-        uint64_t off = UINT64_MAX;
-        if (p->vdec && vt && vt->sample_count > 0 && vt->samples[0].offset < off)
-            off = vt->samples[0].offset;
-        if (p->adec && !p->aud_is_webm && p->v_demux.audio.present && p->v_demux.audio.sample_count > 0 &&
-            p->v_demux.audio.samples[0].offset < off)
-            off = p->v_demux.audio.samples[0].offset;
-        if (off != UINT64_MAX)
-            stream_buf_seek(p->v_sb, off);
-    } else if (p->v_demux.ok || p->a_demux.ok) {
-        if (p->v_sb && p->v_demux.sidx_count > 0)
-            stream_buf_seek(p->v_sb, p->v_demux.sidx_segs[0].offset);
-        if (p->a_sb && !p->aud_is_webm && p->a_demux.sidx_count > 0)
-            stream_buf_seek(p->a_sb, p->a_demux.sidx_segs[0].offset);
+    /* Seek streams to initial_seek_ms (if recovering from 403) or first media byte offset */
+    if (p->initial_seek_ms > 0) {
+        uint32_t target = p->initial_seek_ms;
+        p->initial_seek_ms = 0;
+        rec_player_seek_ms(p, target);
+    } else {
+        if (p->aud_is_webm) {
+            StreamBuf *asb = p->a_sb ? p->a_sb : p->v_sb;
+            if (asb && p->w_demux.first_cluster_off > 0)
+                stream_buf_seek(asb, p->w_demux.first_cluster_off);
+        }
+        if (p->v_demux.ok && !p->v_demux.fragmented && p->v_sb) {
+            uint64_t off = UINT64_MAX;
+            if (p->vdec && vt && vt->sample_count > 0 && vt->samples[0].offset < off)
+                off = vt->samples[0].offset;
+            if (p->adec && !p->aud_is_webm && p->v_demux.audio.present && p->v_demux.audio.sample_count > 0 &&
+                p->v_demux.audio.samples[0].offset < off)
+                off = p->v_demux.audio.samples[0].offset;
+            if (off != UINT64_MAX)
+                stream_buf_seek(p->v_sb, off);
+        } else if (p->v_demux.ok || p->a_demux.ok) {
+            if (p->v_sb && p->v_demux.sidx_count > 0)
+                stream_buf_seek(p->v_sb, p->v_demux.sidx_segs[0].offset);
+            if (p->a_sb && !p->aud_is_webm && p->a_demux.sidx_count > 0)
+                stream_buf_seek(p->a_sb, p->a_demux.sidx_segs[0].offset);
+        }
     }
 
     if (p->vdec && p->want_fullscreen)
@@ -625,12 +636,29 @@ static bool start_decoders(RecPlayer *p)
 
 /* ---- Probing ---- */
 
+static void handle_sb_error(RecPlayer *p, const char *which, StreamBuf *sb)
+{
+    int st = stream_buf_http_status(sb);
+    dbg_log("NET", "%s stream error: %s (HTTP %d, range %lu-%lu / %lu)", which, stream_buf_error(sb), st,
+            (unsigned long)stream_buf_fetch_start(sb), (unsigned long)stream_buf_fetch_end(sb),
+            (unsigned long)stream_buf_total_len(sb));
+    if (st == 403) {
+        uint32_t resume = p->initial_seek_ms;
+        if (p->state == PS_PLAYING)
+            resume = (p->seek_wait_video || p->seek_aud_target_ms >= 0) ? p->last_seek_target_ms
+                                                                        : rec_player_position_ms(p);
+        p->err_403_pending = true;
+        p->err_403_resume_ms = resume;
+    }
+    set_error(p, stream_buf_error(sb));
+}
+
 static void step_probe_moov(RecPlayer *p)
 {
     if (!p->v_sb)
         return;
     if (stream_buf_has_error(p->v_sb)) {
-        set_error(p, stream_buf_error(p->v_sb));
+        handle_sb_error(p, "primary", p->v_sb);
         return;
     }
 
@@ -740,11 +768,11 @@ static void step_probe_moov(RecPlayer *p)
 static void step_probe_dash(RecPlayer *p)
 {
     if (p->a_sb && stream_buf_has_error(p->a_sb)) {
-        set_error(p, stream_buf_error(p->a_sb));
+        handle_sb_error(p, "audio", p->a_sb);
         return;
     }
     if (p->v_sb && stream_buf_has_error(p->v_sb)) {
-        set_error(p, stream_buf_error(p->v_sb));
+        handle_sb_error(p, "video", p->v_sb);
         return;
     }
 
@@ -834,11 +862,11 @@ static bool ensure_dash_moof(StreamBuf *sb, Mp4Demux *d, bool for_video, int *se
 static void step_playing(RecPlayer *p)
 {
     if (p->v_sb && stream_buf_has_error(p->v_sb)) {
-        set_error(p, stream_buf_error(p->v_sb));
+        handle_sb_error(p, "video/primary", p->v_sb);
         return;
     }
     if (p->a_sb && stream_buf_has_error(p->a_sb)) {
-        set_error(p, stream_buf_error(p->a_sb));
+        handle_sb_error(p, "audio", p->a_sb);
         return;
     }
 
@@ -1071,6 +1099,10 @@ void rec_player_stop(RecPlayer *p)
     p->finished_reported = false;
     p->seek_aud_target_ms = -1;
     p->seek_wait_video = false;
+    p->initial_seek_ms = 0;
+    p->last_seek_target_ms = 0;
+    p->err_403_pending = false;
+    p->err_403_resume_ms = 0;
     p->probe_off = 0;
     p->moov_off = 0;
     p->moov_size = 0;
@@ -1104,8 +1136,14 @@ bool rec_player_play_stream(RecPlayer *p, const RecStreamSpec *spec, const Rect 
     p->want_video = spec->want_video;
     p->want_fullscreen = spec->want_video && spec->fullscreen;
     p->two_track = spec->want_video && has_aud;
+    p->initial_seek_ms = spec->initial_seek_ms;
+    p->last_seek_target_ms = spec->initial_seek_ms;
+    p->err_403_pending = false;
     snprintf(p->label, sizeof p->label, "%s",
              (spec->title && spec->title[0]) ? spec->title : (spec->want_video ? "Stream" : "AAC Audio"));
+    dbg_log("PLAY", "Start stream: vid=%d two_track=%d init_seek=%lu ms len=%lu/%lu", p->want_video ? 1 : 0,
+            p->two_track ? 1 : 0, (unsigned long)p->initial_seek_ms, (unsigned long)spec->primary_len,
+            (unsigned long)spec->audio_len);
 
     if (p->two_track) {
         p->v_sb = stream_buf_open_url(p->net, spec->primary_url, ua, spec->primary_len, kVidWinCap);
@@ -1182,6 +1220,7 @@ void rec_player_seek_ms(RecPlayer *p, uint32_t target_ms)
         target_ms = dur;
 
     uint32_t actual_ms = target_ms;
+    p->last_seek_target_ms = target_ms;
     p->finished = false;
     p->finished_reported = false;
     p->seek_aud_target_ms = -1;
@@ -1263,6 +1302,9 @@ void rec_player_seek_ms(RecPlayer *p, uint32_t target_ms)
         aud_mac_flush(p->amac, actual_ms);
     p->vclock_base_ms = actual_ms;
     p->vclock_start_tick = TickCount();
+    dbg_log("PLAY", "Seek target=%lu ms -> actual=%lu ms (frag=%d webm=%d vseg=%d aseg=%d)",
+            (unsigned long)target_ms, (unsigned long)actual_ms, p->v_demux.fragmented ? 1 : 0,
+            p->aud_is_webm ? 1 : 0, p->v_seg, p->a_seg);
     draw_ctrl_bar(p);
 }
 
@@ -1573,4 +1615,41 @@ void rec_player_get_codec_info(RecPlayer *p, RecCodecInfo *out)
         out->audio_bytes = stream_buf_total_len(p->a_sb);
     out->duration_ms = rec_player_duration_ms(p);
     out->position_ms = rec_player_position_ms(p);
+}
+
+bool rec_player_consume_403(RecPlayer *p, uint32_t *out_resume_ms)
+{
+    if (!p || !p->err_403_pending)
+        return false;
+    p->err_403_pending = false;
+    if (out_resume_ms)
+        *out_resume_ms = p->err_403_resume_ms;
+    return true;
+}
+
+void rec_player_dump_debug(RecPlayer *p)
+{
+    static const char *const kStNames[5] = {"IDLE", "PROBE_MOOV", "PROBE_DASH", "PLAYING", "ERROR"};
+    if (!p) {
+        dbg_log("PLAY", "RecPlayer: NULL");
+        return;
+    }
+    const char *sn = ((unsigned)p->state < 5u) ? kStNames[p->state] : "?";
+    dbg_log("PLAY", "State=%s paused=%d 2trk=%d webm=%d pos=%lu/%lu ms", sn, p->paused ? 1 : 0,
+            p->two_track ? 1 : 0, p->aud_is_webm ? 1 : 0, (unsigned long)rec_player_position_ms(p),
+            (unsigned long)rec_player_duration_ms(p));
+    if (p->v_sb) {
+        dbg_log("PLAY", "v_sb: http=%d fetch=%d win=%lu+%lu/%lu tot=%lu err=%s", stream_buf_http_status(p->v_sb),
+                stream_buf_is_fetching(p->v_sb) ? 1 : 0, (unsigned long)stream_buf_win_start(p->v_sb),
+                (unsigned long)stream_buf_win_len(p->v_sb), (unsigned long)stream_buf_win_cap(p->v_sb),
+                (unsigned long)stream_buf_total_len(p->v_sb),
+                stream_buf_has_error(p->v_sb) ? stream_buf_error(p->v_sb) : "none");
+    }
+    if (p->a_sb) {
+        dbg_log("PLAY", "a_sb: http=%d fetch=%d win=%lu+%lu/%lu tot=%lu err=%s", stream_buf_http_status(p->a_sb),
+                stream_buf_is_fetching(p->a_sb) ? 1 : 0, (unsigned long)stream_buf_win_start(p->a_sb),
+                (unsigned long)stream_buf_win_len(p->a_sb), (unsigned long)stream_buf_win_cap(p->a_sb),
+                (unsigned long)stream_buf_total_len(p->a_sb),
+                stream_buf_has_error(p->a_sb) ? stream_buf_error(p->a_sb) : "none");
+    }
 }

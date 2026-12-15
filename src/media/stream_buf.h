@@ -56,6 +56,12 @@ size_t stream_buf_buffered_ahead(const StreamBuf *sb, uint64_t from_off);
 bool stream_buf_eof(const StreamBuf *sb, uint64_t offset);
 bool stream_buf_has_error(const StreamBuf *sb);
 const char *stream_buf_error(const StreamBuf *sb);
+int stream_buf_http_status(const StreamBuf *sb);
+uint64_t stream_buf_win_start(const StreamBuf *sb);
+size_t stream_buf_win_len(const StreamBuf *sb);
+size_t stream_buf_win_cap(const StreamBuf *sb);
+uint64_t stream_buf_fetch_start(const StreamBuf *sb);
+uint64_t stream_buf_fetch_end(const StreamBuf *sb);
 bool stream_buf_is_fetching(const StreamBuf *sb);
 bool stream_buf_is_local(const StreamBuf *sb);
 

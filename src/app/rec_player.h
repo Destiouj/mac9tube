@@ -24,6 +24,7 @@ typedef struct RecStreamSpec {
     uint64_t audio_len;      /* Optional expected audio byte length */
     bool want_video;         /* true = video+audio, false = audio-only */
     bool fullscreen;         /* true = open directly in fullscreen */
+    uint32_t initial_seek_ms;/* optional initial seek timestamp (for seamless 403 recovery) */
 } RecStreamSpec;
 
 void rec_player_global_init(void);
@@ -55,6 +56,8 @@ bool rec_player_is_playing(const RecPlayer *p);
 bool rec_player_is_video_active(const RecPlayer *p);
 bool rec_player_needs_net(const RecPlayer *p);
 bool rec_player_consume_finished(RecPlayer *p);
+bool rec_player_consume_403(RecPlayer *p, uint32_t *out_resume_ms);
+void rec_player_dump_debug(RecPlayer *p);
 typedef struct RecCodecInfo {
     bool active;
     bool has_video;

@@ -5,6 +5,7 @@
  * box-downscales to 148x83 16-bit Mac RGB555 into a TempMem GWorld, and keeps an LRU RAM
  * cache (zero HDD writes). */
 #include "thumb_cache.h"
+#include "debug_log.h"
 
 #include "core/core.h"
 
@@ -363,6 +364,10 @@ void thumb_cache_idle(ThumbCache *tc, bool allow_new_fetches)
             } else {
                 e->failed = true;
             }
+            if (dbg_verbose()) {
+                dbg_log("THUMB", "%s %s (%lu B, HTTP %d)", e->failed ? "FAIL" : "OK", sl->video_id,
+                        (unsigned long)sl->body.len, sl->http_status);
+            }
             au_buf_free(&sl->body);
             sl->in_use = false;
             sl->done = false;
@@ -434,4 +439,38 @@ bool thumb_cache_busy(const ThumbCache *tc)
             return true;
     }
     return false;
+}
+
+void thumb_cache_purge_all(ThumbCache *tc)
+{
+    if (!tc)
+        return;
+    thumb_cache_cancel_pending(tc);
+    for (int i = 0; i < kThumbCacheCap; i++) {
+        dispose_entry_gw(&tc->entries[i]);
+        memset(&tc->entries[i], 0, sizeof tc->entries[i]);
+    }
+}
+
+void thumb_cache_stats(const ThumbCache *tc, int *out_cached, int *out_cap, int *out_queued, int *out_active)
+{
+    int cached = 0, active = 0;
+    if (tc) {
+        for (int i = 0; i < kThumbCacheCap; i++) {
+            if (tc->entries[i].used && !tc->entries[i].failed && tc->entries[i].gw)
+                cached++;
+        }
+        for (int i = 0; i < kThumbMaxActive; i++) {
+            if (tc->slots[i].in_use)
+                active++;
+        }
+    }
+    if (out_cached)
+        *out_cached = cached;
+    if (out_cap)
+        *out_cap = kThumbCacheCap;
+    if (out_queued)
+        *out_queued = tc ? tc->q_count : 0;
+    if (out_active)
+        *out_active = active;
 }

@@ -41,6 +41,7 @@ struct StreamBuf {
     bool no_range;
 
     bool has_err;
+    int last_http_status;
     char err_msg[160];
 };
 
@@ -66,12 +67,14 @@ static void sb_cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *r
     if (!sb || t != sb->xfer)
         return;
     if (r->status < 200 || r->status >= 300) {
+        sb->last_http_status = r->status;
         snprintf(sb->err_msg, sizeof sb->err_msg, "HTTP error %d", r->status);
         sb->has_err = true;
         sb->xfer = NULL;
         au_http_cancel(t);
         return;
     }
+    sb->last_http_status = r->status;
     const char *cr = r->headers ? au_headers_get(r->headers, "content-range") : NULL;
     uint64_t tot = parse_content_range_total(cr);
     if (tot > 0)
@@ -430,5 +433,11 @@ bool stream_buf_eof(const StreamBuf *sb, uint64_t offset)
 
 bool stream_buf_has_error(const StreamBuf *sb) { return sb && sb->has_err; }
 const char *stream_buf_error(const StreamBuf *sb) { return sb ? sb->err_msg : ""; }
+int stream_buf_http_status(const StreamBuf *sb) { return sb ? sb->last_http_status : 0; }
+uint64_t stream_buf_win_start(const StreamBuf *sb) { return sb ? sb->win_start : 0; }
+size_t stream_buf_win_len(const StreamBuf *sb) { return sb ? sb->win_len : 0; }
+size_t stream_buf_win_cap(const StreamBuf *sb) { return sb ? sb->cap : 0; }
+uint64_t stream_buf_fetch_start(const StreamBuf *sb) { return sb ? sb->fetch_start : 0; }
+uint64_t stream_buf_fetch_end(const StreamBuf *sb) { return sb ? sb->fetch_end : 0; }
 bool stream_buf_is_fetching(const StreamBuf *sb) { return sb && sb->xfer != NULL; }
 bool stream_buf_is_local(const StreamBuf *sb) { return sb && sb->is_file; }

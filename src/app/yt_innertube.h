@@ -50,6 +50,7 @@ typedef struct YtMediaInfo {
     char title[128];
     char author[64];
     char stream_ua[128];
+    char client_used[24];
     uint32_t length_sec;
 
     /* Best direct M4A audio stream (itag 140 preferred, 139 fallback) */
@@ -85,6 +86,17 @@ const YtVideoFmt *yt_media_pick_video(const YtMediaInfo *info, int target_height
 
 typedef struct YtClient YtClient;
 
+typedef enum {
+    YT_CLIENT_AUTO = 0,
+    YT_CLIENT_IOS_PRODUCER = 1,
+    YT_CLIENT_IOS_OPUS = 2,
+    YT_CLIENT_ANDROID = 3
+} YtForceClient;
+
+const char *yt_force_client_name(YtForceClient mode);
+void yt_client_set_force(YtClient *yt, YtForceClient mode);
+YtForceClient yt_client_get_force(const YtClient *yt);
+
 /* Extracts an 11-character YouTube video ID from a URL or raw ID.
  * Returns false when input is a free-text search query or playlist-only URL. */
 bool yt_extract_video_id(const char *input, char out_id[16]);
@@ -114,6 +126,9 @@ bool yt_client_playlist(YtClient *yt, const char *playlist_id, YtSearchDoneFn cb
  * first; both fall back cleanly to IOS_PRODUCER if unavailable. */
 bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360, bool prefer_opus, YtPlayerDoneFn cb,
                        void *ctx);
+
+/* Resolves directly via IOS_PRODUCER (seek-safe 0-100% HTTP 206, zero PO-token 403 wall). */
+bool yt_client_resolve_producer(YtClient *yt, const char *video_id, YtPlayerDoneFn cb, void *ctx);
 
 /* Call once per event-loop turn to fire deferred completion callbacks safely
  * outside au_net_pump(). */

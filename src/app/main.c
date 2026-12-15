@@ -13,6 +13,7 @@
 #include "platform/macos9/entropy.h"
 #include "platform/macos9/net_ot.h"
 
+#include "debug_log.h"
 #include "local_proxy.h"
 #include "prefs.h"
 #include "qt_stream.h"
@@ -49,6 +50,7 @@ enum {
     kMenuFile = 129,
     kMenuEdit = 130,
     kMenuOptions = 132,
+    kMenuDebug = 133,
 
     kFileFocus = 1,
     kFileSave = 2,
@@ -80,7 +82,24 @@ enum {
     kOptRamFull = 12,
     kOptRecordilla = 13,
     kOptLowBwAudio = 14,
-    kOptGridView = 16
+    kOptGridView = 16,
+
+    kDbgShowLog = 1,
+    kDbgVerbose = 2,
+    kDbgNetMem = 4,
+    kDbgStreamState = 5,
+    kDbgTraceHdrs = 6,
+    kDbgClientAuto = 8,
+    kDbgClientProd = 9,
+    kDbgClientIosOpus = 10,
+    kDbgClientAndroid = 11,
+    kDbgRetryProd = 13,
+    kDbgCloseIdle = 14,
+    kDbgClearDns = 15,
+    kDbgClearThumbs = 16,
+    kDbgCopyReport = 18,
+    kDbgSaveLog = 19,
+    kDbgClearLog = 20
 };
 
 typedef struct NowStreamMeta {
@@ -98,6 +117,7 @@ typedef struct NowStreamMeta {
     uint32_t length_sec;
     char vid_label[24];
     char aud_label[24];
+    char client_used[24];
 } NowStreamMeta;
 
 typedef struct App {
@@ -144,6 +164,9 @@ typedef struct App {
 
     char now_title[128];
     char now_author[64];
+    char now_vid[16];
+    bool now_403_fallback;
+    uint32_t pending_seek_ms;
     char banner_msg[160];
     NowStreamMeta now_meta;
 
@@ -258,6 +281,22 @@ static void sync_menus(void)
         CheckItem(om, kOptRecordilla, g_app.prefs.use_recordilla);
         CheckItem(om, kOptLowBwAudio, g_app.prefs.low_bw_audio);
         CheckItem(om, kOptGridView, g_app.prefs.grid_view);
+    }
+
+    MenuHandle dm = GetMenuHandle(kMenuDebug);
+    if (dm) {
+        CheckItem(dm, kDbgShowLog, dbg_win_is_open());
+        CheckItem(dm, kDbgVerbose, dbg_verbose());
+        CheckItem(dm, kDbgTraceHdrs, g_app.net && au_net_trace_headers(g_app.net));
+        YtForceClient fc = yt_client_get_force(g_app.yt);
+        CheckItem(dm, kDbgClientAuto, fc == YT_CLIENT_AUTO);
+        CheckItem(dm, kDbgClientProd, fc == YT_CLIENT_IOS_PRODUCER);
+        CheckItem(dm, kDbgClientIosOpus, fc == YT_CLIENT_IOS_OPUS);
+        CheckItem(dm, kDbgClientAndroid, fc == YT_CLIENT_ANDROID);
+        if (g_app.now_vid[0] && g_app.yt)
+            EnableItem(dm, kDbgRetryProd);
+        else
+            DisableItem(dm, kDbgRetryProd);
     }
 }
 
@@ -382,6 +421,11 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
              (vf && vf->label[0]) ? vf->label : (info->video_label[0] ? info->video_label : "MP4"));
     snprintf(g_app.now_meta.aud_label, sizeof g_app.now_meta.aud_label, "%s",
              use_opus ? "Opus" : ((g_app.prefs.low_bw_audio && info->low_audio_url) ? "HE-AAC 48k" : "AAC-LC 128k"));
+    snprintf(g_app.now_meta.client_used, sizeof g_app.now_meta.client_used, "%s",
+             info->client_used[0] ? info->client_used : "Unknown");
+    dbg_log("PLAY", "Resolved [%s] vid=%d (%dx%d) aud=%d (%s) mux=%d", g_app.now_meta.client_used,
+            g_app.now_meta.vid_itag, g_app.now_meta.vid_w, g_app.now_meta.vid_h, g_app.now_meta.aud_itag,
+            g_app.now_meta.aud_label, g_app.now_meta.is_muxed ? 1 : 0);
     char msg[160];
     if (g_app.prefs.use_recordilla && g_app.rec) {
         RecStreamSpec spec;
@@ -406,12 +450,15 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
         spec.user_agent = info->stream_ua;
         spec.title = info->title;
         spec.fullscreen = g_app.prefs.play_fullscreen;
+        spec.initial_seek_ms = g_app.pending_seek_ms;
+        g_app.pending_seek_ms = 0;
         set_banner(msg);
         rec_player_play_stream(g_app.rec, &spec, &g_app.player_rect);
         yt_media_info_free(info);
         sync_menus();
         return;
     }
+    g_app.pending_seek_ms = 0;
 
     if (g_app.want_video && (vf || info->video_url)) {
         const char *lbl = (vf && vf->label[0]) ? vf->label : (info->video_label[0] ? info->video_label : "MP4");
@@ -492,6 +539,9 @@ static void start_resolve_video(const char *vid, const char *hint_title, int idx
     qt_stream_stop(g_app.qt);
     rec_player_stop(g_app.rec);
     g_app.playing_idx = idx;
+    snprintf(g_app.now_vid, sizeof g_app.now_vid, "%s", vid ? vid : "");
+    g_app.now_403_fallback = false;
+    g_app.pending_seek_ms = 0;
     inval_window_rect(&g_app.list_body_rect);
     if (hint_title && hint_title[0])
         snprintf(g_app.now_title, sizeof g_app.now_title, "%s", hint_title);
@@ -1127,9 +1177,10 @@ static void draw_info_win(void)
     draw_info_row(y, "Channel:", g_app.now_author[0] ? g_app.now_author : "-", mr);
     y += 18;
 
-    snprintf(line, sizeof line, "%s  (%s)",
-             m->used_recordilla ? "Recordilla (Native)" : "QuickTime 6",
-             !has_vid ? "Audio Only" : (muxed ? "Muxed MP4" : "2-Track DASH"));
+    snprintf(line, sizeof line, "%s (%s)%s%s%s",
+             m->used_recordilla ? "Recordilla" : "QuickTime 6",
+             !has_vid ? "Audio" : (muxed ? "Muxed MP4" : "2-Track DASH"),
+             m->client_used[0] ? " [" : "", m->client_used, m->client_used[0] ? "]" : "");
     draw_info_row(y, "Engine:", line, mr);
     y += 22;
 
@@ -1325,6 +1376,119 @@ static bool info_win_handle_event(const EventRecord *ev)
     return false;
 }
 
+/* ---- Debug Menu & 403 Seek Recovery Helpers ---- */
+
+static void retry_stream_via_producer(uint32_t resume_ms, const char *reason)
+{
+    if (!g_app.yt || !g_app.now_vid[0])
+        return;
+    qt_stream_stop(g_app.qt);
+    rec_player_stop(g_app.rec);
+    g_app.pending_seek_ms = resume_ms;
+    dbg_log("403", "%s -> IOS_PRODUCER (%s @ %lu ms)", reason ? reason : "Retry", g_app.now_vid,
+            (unsigned long)resume_ms);
+    set_banner("HTTP 403 on seek — switching to seek-safe stream...");
+    if (!yt_client_resolve_producer(g_app.yt, g_app.now_vid, on_player_resolved, NULL)) {
+        g_app.pending_seek_ms = 0;
+        set_banner("Could not re-resolve seek-safe stream.");
+    }
+    sync_menus();
+}
+
+static void dbg_format_stats_bar(char *out, size_t cap)
+{
+    unsigned long fmem_kb = (unsigned long)(FreeMem() / 1024L);
+    unsigned long tmem_kb = (unsigned long)(TempFreeMem() / 1024L);
+    int net_act = g_app.net ? au_net_active(g_app.net) : 0;
+    AuNetConnInfo conns[16];
+    int nconns = g_app.net ? au_net_connections(g_app.net, conns, 16) : 0;
+    int tc_cached = 0, tc_cap = 0, tc_q = 0, tc_act = 0;
+    thumb_cache_stats(g_app.thumbs, &tc_cached, &tc_cap, &tc_q, &tc_act);
+    snprintf(out, cap, "AppFree:%luK  Temp:%luK  Net:%d act/%d conn  Thumbs:%d/%d  Client:%s", fmem_kb, tmem_kb,
+             net_act, nconns, tc_cached, tc_cap, yt_force_client_name(yt_client_get_force(g_app.yt)));
+}
+
+static void dbg_build_summary_header(char *out, size_t cap)
+{
+    unsigned long fmem_kb = (unsigned long)(FreeMem() / 1024L);
+    unsigned long tmem_kb = (unsigned long)(TempFreeMem() / 1024L);
+    AuDnsStats ds;
+    memset(&ds, 0, sizeof ds);
+    if (g_app.net)
+        au_net_dns_stats(g_app.net, &ds);
+    int tc_cached = 0, tc_cap = 0, tc_q = 0, tc_act = 0;
+    thumb_cache_stats(g_app.thumbs, &tc_cached, &tc_cap, &tc_q, &tc_act);
+    snprintf(out, cap,
+             "Mac9Tube %s Debug Report\r"
+             "Mem: AppFree=%lu KB, TempFree=%lu KB\r"
+             "Prefs: vid=%d res=%dp opus=%d rec=%d grid=%d force=%s\r"
+             "DNS: entries=%u lookups=%lu hits=%lu\r"
+             "Thumbs: cached=%d/%d queued=%d active=%d\r"
+             "Now: vid=%s client=%s 403_fb=%d pos=%lu/%lu ms\r",
+             MAC9TUBE_VERSION, fmem_kb, tmem_kb, g_app.want_video ? 1 : 0, g_app.prefs.video_res,
+             g_app.prefs.low_bw_audio ? 1 : 0, g_app.prefs.use_recordilla ? 1 : 0, g_app.prefs.grid_view ? 1 : 0,
+             yt_force_client_name(yt_client_get_force(g_app.yt)), ds.entries, ds.lookups, ds.hits, tc_cached, tc_cap,
+             tc_q, tc_act, g_app.now_vid[0] ? g_app.now_vid : "-",
+             g_app.now_meta.client_used[0] ? g_app.now_meta.client_used : "-", g_app.now_403_fallback ? 1 : 0,
+             (unsigned long)rec_player_position_ms(g_app.rec), (unsigned long)rec_player_duration_ms(g_app.rec));
+}
+
+static void dbg_do_copy_report(void)
+{
+    char hdr[512];
+    dbg_build_summary_header(hdr, sizeof hdr);
+    if (dbg_copy_to_clipboard(hdr))
+        set_banner("Debug report copied to Clipboard.");
+    else
+        set_banner("Failed to copy debug report.");
+}
+
+static void dbg_do_save_report(void)
+{
+    char hdr[512];
+    dbg_build_summary_header(hdr, sizeof hdr);
+    if (dbg_save_to_file(hdr)) {
+        dbg_log("APP", "Saved Mac9Tube Debug Log.txt");
+        set_banner("Saved Mac9Tube Debug Log.txt");
+    } else {
+        set_banner("Could not save Mac9Tube Debug Log.txt");
+    }
+}
+
+static void dbg_dump_net_mem(void)
+{
+    unsigned long fmem_kb = (unsigned long)(FreeMem() / 1024L);
+    unsigned long tmem_kb = (unsigned long)(TempFreeMem() / 1024L);
+    dbg_log("MEM", "AppFree=%lu KB, TempFree=%lu KB", fmem_kb, tmem_kb);
+    if (g_app.net) {
+        AuDnsStats ds;
+        au_net_dns_stats(g_app.net, &ds);
+        dbg_log("NET", "Active xfers=%d | DNS entries=%u lookups=%lu hits=%lu reqs=%lu", au_net_active(g_app.net),
+                ds.entries, ds.lookups, ds.hits, ds.requests);
+        AuNetConnInfo conns[16];
+        int n = au_net_connections(g_app.net, conns, 16);
+        dbg_log("NET", "Open connections: %d", n);
+        for (int i = 0; i < n; i++) {
+            dbg_log("NET", "  #%lu %s:%u %s %s served=%d", (unsigned long)conns[i].id, conns[i].host,
+                    (unsigned)conns[i].port, conns[i].tls ? "TLS" : "TCP", conns[i].busy ? "BUSY" : "IDLE",
+                    conns[i].served);
+        }
+    }
+    int tc_cached = 0, tc_cap = 0, tc_q = 0, tc_act = 0;
+    thumb_cache_stats(g_app.thumbs, &tc_cached, &tc_cap, &tc_q, &tc_act);
+    dbg_log("THUMB", "Cache=%d/%d queued=%d active=%d", tc_cached, tc_cap, tc_q, tc_act);
+}
+
+static void dbg_dump_stream_state(void)
+{
+    dbg_log("PLAY", "vid=%s client=%s force=%s 403_fb=%d want_vid=%d res=%dp opus=%d",
+            g_app.now_vid[0] ? g_app.now_vid : "-",
+            g_app.now_meta.client_used[0] ? g_app.now_meta.client_used : "-",
+            yt_force_client_name(yt_client_get_force(g_app.yt)), g_app.now_403_fallback ? 1 : 0,
+            g_app.want_video ? 1 : 0, g_app.prefs.video_res, g_app.prefs.low_bw_audio ? 1 : 0);
+    rec_player_dump_debug(g_app.rec);
+}
+
 static void handle_menu(long choice)
 {
     short menu = (short)((choice >> 16) & 0xFFFF);
@@ -1455,6 +1619,96 @@ static void handle_menu(long choice)
             if (item == kOptGridView)
                 set_banner(g_app.prefs.grid_view ? "Grid View (Previews)." : "List View.");
         }
+    } else if (menu == kMenuDebug) {
+        switch (item) {
+        case kDbgShowLog:
+            if (dbg_win_is_open() && FrontWindow() != g_app.win)
+                dbg_win_close();
+            else
+                dbg_win_open(dbg_format_stats_bar, dbg_do_copy_report, dbg_do_save_report);
+            break;
+        case kDbgVerbose:
+            dbg_set_verbose(!dbg_verbose());
+            dbg_log("APP", "Verbose logging: %s", dbg_verbose() ? "ON" : "OFF");
+            break;
+        case kDbgNetMem:
+            dbg_dump_net_mem();
+            dbg_win_open(dbg_format_stats_bar, dbg_do_copy_report, dbg_do_save_report);
+            break;
+        case kDbgStreamState:
+            dbg_dump_stream_state();
+            dbg_win_open(dbg_format_stats_bar, dbg_do_copy_report, dbg_do_save_report);
+            break;
+        case kDbgTraceHdrs:
+            if (g_app.net) {
+                bool on = !au_net_trace_headers(g_app.net);
+                au_net_set_trace_headers(g_app.net, on);
+                dbg_log("NET", "HTTP header tracing: %s", on ? "ON" : "OFF");
+            }
+            break;
+        case kDbgClientAuto:
+            yt_client_set_force(g_app.yt, YT_CLIENT_AUTO);
+            dbg_log("YT", "Forced client: Auto");
+            set_banner("Debug: Client set to Auto.");
+            break;
+        case kDbgClientProd:
+            yt_client_set_force(g_app.yt, YT_CLIENT_IOS_PRODUCER);
+            dbg_log("YT", "Forced client: IOS_PRODUCER (Seek-Safe)");
+            set_banner("Debug: Client forced to IOS_PRODUCER.");
+            break;
+        case kDbgClientIosOpus:
+            yt_client_set_force(g_app.yt, YT_CLIENT_IOS_OPUS);
+            dbg_log("YT", "Forced client: IOS 20.10.4 (Opus)");
+            set_banner("Debug: Client forced to IOS 20.10.4.");
+            break;
+        case kDbgClientAndroid:
+            yt_client_set_force(g_app.yt, YT_CLIENT_ANDROID);
+            dbg_log("YT", "Forced client: ANDROID (360p Muxed)");
+            set_banner("Debug: Client forced to ANDROID.");
+            break;
+        case kDbgRetryProd:
+            if (g_app.now_vid[0]) {
+                uint32_t cur_ms = rec_player_position_ms(g_app.rec);
+                g_app.now_403_fallback = true;
+                retry_stream_via_producer(cur_ms, "Manual Debug retry");
+            }
+            break;
+        case kDbgCloseIdle:
+            if (g_app.net) {
+                au_net_close_idle(g_app.net);
+                dbg_log("NET", "Closed idle pooled connections");
+                set_banner("Closed idle connections.");
+            }
+            break;
+        case kDbgClearDns:
+            if (g_app.net) {
+                au_net_clear_dns(g_app.net);
+                dbg_log("NET", "Cleared DNS cache");
+                set_banner("Cleared DNS cache.");
+            }
+            break;
+        case kDbgClearThumbs:
+            if (g_app.thumbs) {
+                thumb_cache_purge_all(g_app.thumbs);
+                dbg_log("THUMB", "Purged all cached thumbnails");
+                inval_window_rect(&g_app.list_body_rect);
+                set_banner("Cleared thumbnail cache.");
+            }
+            break;
+        case kDbgCopyReport:
+            dbg_do_copy_report();
+            break;
+        case kDbgSaveLog:
+            dbg_do_save_report();
+            break;
+        case kDbgClearLog:
+            dbg_clear();
+            set_banner("Cleared debug log.");
+            break;
+        default:
+            break;
+        }
+        sync_menus();
     }
     HiliteMenu(0);
 }
@@ -1711,6 +1965,8 @@ int main(void)
     RegisterAppearanceClient();
 
     au_set_oom_handler(on_oom);
+    dbg_init();
+    dbg_log("APP", "Mac9Tube %s started", MAC9TUBE_VERSION);
 
     Handle mbar = GetNewMBar(128);
     if (mbar) {
@@ -1760,6 +2016,7 @@ int main(void)
             if (g_app.entropy)
                 au_mac_entropy_event(g_app.entropy, &ev);
             if (!updater_handle_event(&ev) && !prefs_win_handle_event(&ev) && !info_win_handle_event(&ev) &&
+                !dbg_win_handle_event(&ev) &&
                 !(rec_player_is_fullscreen(g_app.rec) && rec_player_event(g_app.rec, &ev)) &&
                 !(qt_stream_is_fullscreen(g_app.qt) && qt_stream_event(g_app.qt, &ev))) {
                 switch (ev.what) {
@@ -1797,8 +2054,17 @@ int main(void)
 
         if (g_app.rec) {
             rec_player_idle(g_app.rec);
-            if (rec_player_consume_finished(g_app.rec) && g_app.prefs.auto_next && g_app.playing_idx >= 0 &&
-                g_app.playing_idx + 1 < g_app.results.count) {
+            uint32_t resume_ms = 0;
+            if (rec_player_consume_403(g_app.rec, &resume_ms)) {
+                if (g_app.now_vid[0] && !g_app.now_403_fallback) {
+                    g_app.now_403_fallback = true;
+                    retry_stream_via_producer(resume_ms, "HTTP 403 on stream/seek");
+                } else {
+                    dbg_log("403", "HTTP 403 persisted after IOS_PRODUCER fallback at %lu ms",
+                            (unsigned long)resume_ms);
+                }
+            } else if (rec_player_consume_finished(g_app.rec) && g_app.prefs.auto_next && g_app.playing_idx >= 0 &&
+                       g_app.playing_idx + 1 < g_app.results.count) {
                 play_track_at(g_app.playing_idx + 1);
             }
         }
@@ -1840,11 +2106,12 @@ int main(void)
             thumb_cache_idle(g_app.thumbs,
                              g_app.prefs.grid_view && !vid_active && !yt_client_busy(g_app.yt) && !updater_busy());
         updater_idle();
+        dbg_win_idle();
         if (g_app.info_win && (now - g_app.last_info_tick) >= 60UL) {
             g_app.last_info_tick = now;
             info_win_invalidate();
         }
-        if (g_app.win && g_app.active && !playing && !prefs_win_is_open() && !g_app.info_win &&
+        if (g_app.win && g_app.active && !playing && !prefs_win_is_open() && !g_app.info_win && !dbg_win_is_open() &&
             !qt_stream_is_fullscreen(g_app.qt) && !rec_player_is_fullscreen(g_app.rec) &&
             (now - last_ctrl_tick) >= 15UL) {
             last_ctrl_tick = now;
@@ -1852,6 +2119,7 @@ int main(void)
         }
     }
 
+    dbg_win_close();
     info_win_close();
     prefs_win_close();
     updater_shutdown();

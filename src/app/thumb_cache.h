@@ -32,4 +32,10 @@ bool thumb_cache_draw(ThumbCache *tc, const char *video_id, const Rect *dst_rect
 /* True when transfers are in flight or queued. */
 bool thumb_cache_busy(const ThumbCache *tc);
 
+/* Purges all decoded GWorld thumbnails + pending queue (Debug menu). */
+void thumb_cache_purge_all(ThumbCache *tc);
+
+/* Returns live cache occupancy counters for diagnostics. */
+void thumb_cache_stats(const ThumbCache *tc, int *out_cached, int *out_cap, int *out_queued, int *out_active);
+
 #endif
