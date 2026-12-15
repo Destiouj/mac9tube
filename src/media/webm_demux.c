@@ -508,8 +508,9 @@ uint64_t webm_demux_seek_ms(WebmDemux *w, StreamBuf *sb, uint32_t target_ms, uin
     if (tot > w->first_cluster_off && w->duration_ms > 0) {
         if (target_ms >= w->duration_ms)
             target_ms = w->duration_ms;
+        uint32_t est_ms = target_ms > 10000u ? (target_ms - 10000u) : 0;
         off = w->first_cluster_off +
-              ((uint64_t)(tot - w->first_cluster_off) * (uint64_t)target_ms) / (uint64_t)w->duration_ms;
+              ((uint64_t)(tot - w->first_cluster_off) * (uint64_t)est_ms) / (uint64_t)w->duration_ms;
     }
     w->cur_off = off;
     w->in_cluster = false;

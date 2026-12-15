@@ -882,20 +882,51 @@ static void step_playing(RecPlayer *p)
     if (p->adec && p->amac && !p->a_eof && !p->seek_wait_video) {
         StreamBuf *asb = p->a_sb ? p->a_sb : p->v_sb;
         if (p->aud_is_webm) {
-            for (int burst = 0; burst < 6 && aud_mac_free_frames(p->amac) >= 1024; burst++) {
-                const uint8_t *pkt = NULL;
-                size_t psz = 0;
-                uint32_t pts = 0;
-                int wr = webm_demux_next_packet(&p->w_demux, asb, &pkt, &psz, &pts);
-                if (wr < 0) {
-                    p->a_eof = true;
-                    break;
+            if (p->seek_aud_target_ms >= 0) {
+                uint32_t goal = (uint32_t)p->seek_aud_target_ms;
+                for (int skip = 0; skip < 600; skip++) {
+                    const uint8_t *pkt = NULL;
+                    size_t psz = 0;
+                    uint32_t pts = 0;
+                    int wr = webm_demux_next_packet(&p->w_demux, asb, &pkt, &psz, &pts);
+                    if (wr < 0) {
+                        p->a_eof = true;
+                        p->seek_aud_target_ms = -1;
+                        break;
+                    }
+                    if (wr == 0)
+                        break;
+                    if (pts + 20u >= goal) {
+                        p->seek_aud_target_ms = -1;
+                        aud_mac_flush(p->amac, pts);
+                        dbg_log("PLAY", "Opus seek synced: goal=%lu ms -> pkt=%lu ms", (unsigned long)goal,
+                                (unsigned long)pts);
+                        int frames = aud_dec_decode(p->adec, pkt, psz, p->pcm_tmp, 4096);
+                        if (frames > 0)
+                            aud_mac_push_pcm(p->amac, p->pcm_tmp, frames);
+                        break;
+                    }
+                    /* Decode 2 preroll frames (40 ms) right before target so Opus MDCT resumes click-free */
+                    if (pts + 60u >= goal)
+                        (void)aud_dec_decode(p->adec, pkt, psz, p->pcm_tmp, 4096);
                 }
-                if (wr == 0)
-                    break;
-                int frames = aud_dec_decode(p->adec, pkt, psz, p->pcm_tmp, 4096);
-                if (frames > 0)
-                    aud_mac_push_pcm(p->amac, p->pcm_tmp, frames);
+            }
+            if (p->seek_aud_target_ms < 0 && !p->a_eof) {
+                for (int burst = 0; burst < 6 && aud_mac_free_frames(p->amac) >= 1024; burst++) {
+                    const uint8_t *pkt = NULL;
+                    size_t psz = 0;
+                    uint32_t pts = 0;
+                    int wr = webm_demux_next_packet(&p->w_demux, asb, &pkt, &psz, &pts);
+                    if (wr < 0) {
+                        p->a_eof = true;
+                        break;
+                    }
+                    if (wr == 0)
+                        break;
+                    int frames = aud_dec_decode(p->adec, pkt, psz, p->pcm_tmp, 4096);
+                    if (frames > 0)
+                        aud_mac_push_pcm(p->amac, p->pcm_tmp, frames);
+                }
             }
             aud_mac_idle(p->amac);
         } else {
@@ -988,6 +1019,8 @@ static void step_playing(RecPlayer *p)
                                 if (p->seek_wait_video) {
                                     p->seek_wait_video = false;
                                     p->vclock_start_tick = now_tick;
+                                    if (p->seek_aud_target_ms >= 0)
+                                        p->seek_aud_target_ms = (int32_t)s->pts_ms;
                                 }
                                 blit_gworld_to_window(p);
                             }
@@ -1228,8 +1261,11 @@ void rec_player_seek_ms(RecPlayer *p, uint32_t target_ms)
 
     if (p->aud_is_webm && !p->vdec) {
         StreamBuf *asb = p->a_sb ? p->a_sb : p->v_sb;
-        uint64_t off = webm_demux_seek_ms(&p->w_demux, asb, target_ms, &actual_ms);
+        uint32_t a_act = target_ms;
+        uint64_t off = webm_demux_seek_ms(&p->w_demux, asb, target_ms, &a_act);
         p->a_eof = false;
+        p->seek_aud_target_ms = (int32_t)target_ms;
+        actual_ms = target_ms;
         if (asb)
             stream_buf_seek(asb, off);
     } else if (!p->v_demux.fragmented && p->v_sb) {
@@ -1273,7 +1309,8 @@ void rec_player_seek_ms(RecPlayer *p, uint32_t target_ms)
                 uint32_t a_act = aud_goal;
                 uint64_t off = webm_demux_seek_ms(&p->w_demux, asb, aud_goal, &a_act);
                 p->a_eof = false;
-                actual_ms = a_act;
+                p->seek_aud_target_ms = (int32_t)aud_goal;
+                actual_ms = aud_goal;
                 stream_buf_seek(asb, off);
             } else {
                 Mp4Demux *adm = p->a_sb ? &p->a_demux : &p->v_demux;
@@ -1294,8 +1331,10 @@ void rec_player_seek_ms(RecPlayer *p, uint32_t target_ms)
         }
     }
 
-    if (p->vdec)
+    if (p->vdec) {
         vid_dec_reset(p->vdec);
+        vid_dec_set_skip(p->vdec, 0, 0);
+    }
     if (p->adec)
         aud_dec_reset(p->adec);
     if (p->amac)
