@@ -117,7 +117,7 @@ resource 'MENU' (133) {
 		"-", noIcon, noKey, noMark, plain;
 		"Client: Auto (Default)", noIcon, noKey, noMark, plain;
 		"Client: IOS_PRODUCER (Seek-Safe)", noIcon, noKey, noMark, plain;
-		"Client: IOS 20.10.4 (Opus)", noIcon, noKey, noMark, plain;
+		"Client: VISIONOS 1.02 (Opus)", noIcon, noKey, noMark, plain;
 		"Client: ANDROID (360p Muxed)", noIcon, noKey, noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Retry Stream via IOS_PRODUCER", noIcon, noKey, noMark, plain;

@@ -1658,8 +1658,8 @@ static void handle_menu(long choice)
             break;
         case kDbgClientIosOpus:
             yt_client_set_force(g_app.yt, YT_CLIENT_IOS_OPUS);
-            dbg_log("YT", "Forced client: IOS 20.10.4 (Opus)");
-            set_banner("Debug: Client forced to IOS 20.10.4.");
+            dbg_log("YT", "Forced client: VISIONOS 1.02 (Opus)");
+            set_banner("Debug: Client forced to VISIONOS 1.02 (Opus).");
             break;
         case kDbgClientAndroid:
             yt_client_set_force(g_app.yt, YT_CLIENT_ANDROID);

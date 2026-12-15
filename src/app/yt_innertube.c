@@ -1152,6 +1152,7 @@ typedef enum {
     YT_OP_NONE = 0,
     YT_OP_SEARCH,
     YT_OP_PLAYLIST,
+    YT_OP_VISITOR_ID,
     YT_OP_PLAYER_ANDROID,
     YT_OP_PLAYER_ANDROID_VR,
     YT_OP_PLAYER_IOS
@@ -1164,6 +1165,7 @@ struct YtClient {
     AuBuf resp;
     int http_status;
     char req_vid[16];
+    char visitor_data[160];
     bool fallback_to_ios;
     YtForceClient force_client;
 
@@ -1214,7 +1216,7 @@ const char *yt_force_client_name(YtForceClient mode)
     case YT_CLIENT_IOS_PRODUCER:
         return "IOS_PRODUCER";
     case YT_CLIENT_IOS_OPUS:
-        return "IOS 20.10.4 (Opus)";
+        return "VISIONOS 1.02 (Opus)";
     case YT_CLIENT_ANDROID:
         return "ANDROID (360p Muxed)";
     default:
@@ -1313,8 +1315,8 @@ static void yt_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
     yt->pending_done = true;
 }
 
-static bool start_post(YtClient *yt, const char *url, const char *ua, const char *client_id, const char *client_ver,
-                       const char *body, size_t body_len)
+static bool start_post_ex(YtClient *yt, const char *url, const char *ua, const char *client_id,
+                          const char *client_ver, const char *visitor_id, const char *body, size_t body_len)
 {
     AuHttpRequest rq;
     au_http_request_init(&rq, url);
@@ -1329,6 +1331,8 @@ static bool start_post(YtClient *yt, const char *url, const char *ua, const char
         au_headers_set(&rq.headers, "X-YouTube-Client-Name", client_id);
     if (client_ver && client_ver[0])
         au_headers_set(&rq.headers, "X-YouTube-Client-Version", client_ver);
+    if (visitor_id && visitor_id[0])
+        au_headers_set(&rq.headers, "X-Goog-Visitor-Id", visitor_id);
 
     AuHttpCallbacks cb;
     memset(&cb, 0, sizeof cb);
@@ -1340,6 +1344,12 @@ static bool start_post(YtClient *yt, const char *url, const char *ua, const char
     yt->xfer = au_http_start(yt->net, &rq, &cb);
     au_http_request_free(&rq);
     return yt->xfer != NULL;
+}
+
+static bool start_post(YtClient *yt, const char *url, const char *ua, const char *client_id, const char *client_ver,
+                       const char *body, size_t body_len)
+{
+    return start_post_ex(yt, url, ua, client_id, client_ver, NULL, body, body_len);
 }
 
 bool yt_client_search(YtClient *yt, const char *query, YtSearchDoneFn cb, void *ctx)
@@ -1429,20 +1439,40 @@ static bool start_player_android(YtClient *yt, const char *video_id)
                       "21.26.364", body, (size_t)n);
 }
 
-static bool start_player_ios_opus(YtClient *yt, const char *video_id)
+static bool start_fetch_visitor_id(YtClient *yt, bool allow_fallback)
 {
+    yt->op = YT_OP_VISITOR_ID;
+    yt->fallback_to_ios = allow_fallback;
+    const char *body =
+        "{\"context\":{\"client\":{\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.02\",\"hl\":\"en\",\"gl\":\"US\"}}}";
+    dbg_log("YT", "Fetching VISIONOS visitorData...");
+    return start_post_ex(yt, "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", YT_IOS_OPUS_UA, "101",
+                         "1.02", NULL, body, strlen(body));
+}
+
+static bool start_player_visionos(YtClient *yt, const char *video_id, bool allow_fallback)
+{
+    if (!yt->visitor_data[0])
+        return start_fetch_visitor_id(yt, allow_fallback);
+
     yt->op = YT_OP_PLAYER_ANDROID_VR;
-    yt->fallback_to_ios = true;
-    char body[512];
-    int n = snprintf(body, sizeof body,
-                     "{\"videoId\":\"%s\",\"context\":{\"client\":{\"clientName\":\"IOS\","
-                     "\"clientVersion\":\"20.10.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\","
-                     "\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}}}",
-                     video_id);
-    if (n <= 0 || (size_t)n >= sizeof body)
-        return false;
-    return start_post(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_IOS_OPUS_UA, "5",
-                      "20.10.4", body, (size_t)n);
+    yt->fallback_to_ios = allow_fallback;
+
+    AuBuf body;
+    au_buf_init(&body);
+    au_buf_puts(&body, "{\"videoId\":");
+    append_json_escaped(&body, video_id);
+    au_buf_puts(&body,
+                ",\"context\":{\"client\":{\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.02\","
+                "\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\","
+                "\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\",\"hl\":\"en\",\"gl\":\"US\",\"visitorData\":");
+    append_json_escaped(&body, yt->visitor_data);
+    au_buf_puts(&body, "}},\"contentCheckOk\":true,\"racyCheckOk\":true}");
+
+    bool ok = start_post_ex(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_IOS_OPUS_UA, "101",
+                            "1.02", yt->visitor_data, body.data, body.len);
+    au_buf_free(&body);
+    return ok;
 }
 
 bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360, bool prefer_opus, YtPlayerDoneFn cb,
@@ -1460,16 +1490,15 @@ bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360
         dbg_log("YT", "Resolve %s via forced IOS_PRODUCER", video_id);
         ok = start_player_ios(yt, video_id);
     } else if (yt->force_client == YT_CLIENT_IOS_OPUS) {
-        dbg_log("YT", "Resolve %s via forced IOS 20.10.4", video_id);
-        ok = start_player_ios_opus(yt, video_id);
-        yt->fallback_to_ios = false;
+        dbg_log("YT", "Resolve %s via forced VISIONOS 1.02", video_id);
+        ok = start_player_visionos(yt, video_id, false);
     } else if (yt->force_client == YT_CLIENT_ANDROID) {
         dbg_log("YT", "Resolve %s via forced ANDROID", video_id);
         ok = start_player_android(yt, video_id);
         yt->fallback_to_ios = false;
     } else {
         dbg_log("YT", "Resolve %s (auto: opus=%d mux360=%d)", video_id, prefer_opus ? 1 : 0, prefer_muxed_360 ? 1 : 0);
-        ok = prefer_opus ? start_player_ios_opus(yt, video_id)
+        ok = prefer_opus ? start_player_visionos(yt, video_id, true)
                          : (prefer_muxed_360 ? start_player_android(yt, video_id) : start_player_ios(yt, video_id));
     }
     if (!ok) {
@@ -1519,8 +1548,46 @@ void yt_client_idle(YtClient *yt)
     yt->pending_fail = false;
     yt->err_msg[0] = 0;
 
+    if (op == YT_OP_VISITOR_ID) {
+        bool got_vd = false;
+        if (!failed && resp.data && resp.len > 0) {
+            size_t rcs = 0, rce = 0, vs = 0, ve = 0;
+            if (json_obj_get(resp.data, 0, resp.len, "responseContext", &rcs, &rce) &&
+                json_obj_get(resp.data, rcs, rce, "visitorData", &vs, &ve) &&
+                read_json_str_copy(resp.data, vs, ve, yt->visitor_data, sizeof yt->visitor_data) &&
+                yt->visitor_data[0]) {
+                got_vd = true;
+            }
+        }
+        au_buf_free(&resp);
+        if (got_vd) {
+            dbg_log("YT", "Got VISIONOS visitorData (%lu B)", (unsigned long)strlen(yt->visitor_data));
+            yt->player_cb = pcb;
+            yt->cb_ctx = cctx;
+            if (start_player_visionos(yt, vid, can_fb))
+                return;
+        } else {
+            dbg_log("YT", "visitorData fetch failed (%s)", err[0] ? err : "missing field");
+        }
+        if (can_fb) {
+            yt->player_cb = pcb;
+            yt->cb_ctx = cctx;
+            if (start_player_ios(yt, vid))
+                return;
+        }
+        yt->player_cb = NULL;
+        yt->cb_ctx = NULL;
+        if (pcb) {
+            YtMediaInfo info;
+            memset(&info, 0, sizeof info);
+            snprintf(info.error, sizeof info.error, "%s", err[0] ? err : "Could not obtain YouTube visitorData");
+            pcb(cctx, &info);
+        }
+        return;
+    }
+
     if ((op == YT_OP_PLAYER_ANDROID || op == YT_OP_PLAYER_ANDROID_VR) && can_fb) {
-        /* ANDROID -> require muxed 360p itag 18; ANDROID_VR -> require direct WebM Opus.
+        /* ANDROID -> require muxed 360p itag 18; VISIONOS -> require direct WebM Opus.
          * If unavailable (e.g. LOGIN_REQUIRED), fall back cleanly to IOS_PRODUCER. */
         YtMediaInfo info;
         memset(&info, 0, sizeof info);
@@ -1541,7 +1608,7 @@ void yt_client_idle(YtClient *yt)
             snprintf(info.stream_ua, sizeof info.stream_ua, "%s",
                      op == YT_OP_PLAYER_ANDROID_VR ? YT_IOS_OPUS_UA : YT_ANDROID_UA);
             snprintf(info.client_used, sizeof info.client_used, "%s",
-                     op == YT_OP_PLAYER_ANDROID_VR ? "IOS 20.10.4" : "ANDROID");
+                     op == YT_OP_PLAYER_ANDROID_VR ? "VISIONOS 1.02" : "ANDROID");
             dbg_log("YT", "Resolved %s via %s (fmts=%d opus=%d aud=%d)", vid, info.client_used, info.video_fmt_count,
                     info.opus_itag, info.audio_itag);
             yt->player_cb = NULL;
@@ -1552,8 +1619,10 @@ void yt_client_idle(YtClient *yt)
                 yt_media_info_free(&info);
             return;
         }
+        if (op == YT_OP_PLAYER_ANDROID_VR)
+            yt->visitor_data[0] = 0; /* refresh visitorData next time */
         dbg_log("YT", "%s unusable for %s (%s) -> fallback to IOS_PRODUCER",
-                op == YT_OP_PLAYER_ANDROID_VR ? "IOS 20.10.4" : "ANDROID", vid,
+                op == YT_OP_PLAYER_ANDROID_VR ? "VISIONOS 1.02" : "ANDROID", vid,
                 info.error[0] ? info.error : (err[0] ? err : "no matching format"));
         yt_media_info_free(&info);
         if (start_player_ios(yt, vid))
@@ -1638,7 +1707,7 @@ void yt_client_idle(YtClient *yt)
             yt_parse_player_json(vid, resp.data, resp.len, &info);
         if (op == YT_OP_PLAYER_ANDROID_VR) {
             snprintf(info.stream_ua, sizeof info.stream_ua, "%s", YT_IOS_OPUS_UA);
-            snprintf(info.client_used, sizeof info.client_used, "IOS 20.10.4");
+            snprintf(info.client_used, sizeof info.client_used, "VISIONOS 1.02");
         } else if (op == YT_OP_PLAYER_ANDROID) {
             snprintf(info.stream_ua, sizeof info.stream_ua, "%s", YT_ANDROID_UA);
             snprintf(info.client_used, sizeof info.client_used, "ANDROID");
