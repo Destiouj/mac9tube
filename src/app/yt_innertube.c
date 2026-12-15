@@ -395,6 +395,33 @@ static bool looks_like_playlist_id(const char *s)
            strncmp(s, "RD", 2) == 0 || strncmp(s, "FL", 2) == 0 || strncmp(s, "LL", 2) == 0;
 }
 
+static void extract_thumb_vid_from_slice(const char *s, size_t start, size_t end, char out_vid[16])
+{
+    static const char *const kMarkers[2] = {"ytimg.com/vi/", "ytimg.com/vi_webp/"};
+    for (int m = 0; m < 2; m++) {
+        size_t ml = strlen(kMarkers[m]);
+        for (size_t i = start; i + ml + 11 <= end; i++) {
+            if (s[i] == 'y' && memcmp(s + i, kMarkers[m], ml) == 0) {
+                const char *cand = s + i + ml;
+                bool ok = true;
+                for (size_t k = 0; k < 11; k++) {
+                    unsigned char c = (unsigned char)cand[k];
+                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+                          c == '_')) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok && (i + ml + 11 == end || cand[11] == '/' || cand[11] == '\\' || cand[11] == '"')) {
+                    memcpy(out_vid, cand, 11);
+                    out_vid[11] = 0;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 void yt_parse_search_json(const char *json, size_t len, YtSearchResult *out)
 {
     memset(out, 0, sizeof *out);
@@ -500,6 +527,7 @@ void yt_parse_search_json(const char *json, size_t len, YtSearchResult *out)
             memset(it, 0, sizeof *it);
             it->is_playlist = true;
             snprintf(it->playlist_id, sizeof it->playlist_id, "%s", pid);
+            extract_thumb_vid_from_slice(json, p, obj_end, it->video_id);
 
             if (json_obj_get(json, p, obj_end, "title", &vs, &ve))
                 yt_extract_text_obj(json, vs, ve, it->title, sizeof it->title);
@@ -539,6 +567,7 @@ void yt_parse_search_json(const char *json, size_t len, YtSearchResult *out)
             memset(it, 0, sizeof *it);
             it->is_playlist = true;
             snprintf(it->playlist_id, sizeof it->playlist_id, "%s", pid);
+            extract_thumb_vid_from_slice(json, p, obj_end, it->video_id);
 
             size_t ms = 0, me = 0;
             if (json_obj_get(json, p, obj_end, "metadata", &ms, &me)) {

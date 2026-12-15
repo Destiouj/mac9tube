@@ -14,6 +14,7 @@ typedef struct Mac9Prefs {
     bool buffer_full_ram; /* false = quiet stream (no HDD), true = download full video to RAM */
     bool use_recordilla;  /* use embedded Recordilla player engine */
     bool low_bw_audio;    /* prefer 48k HE-AAC (itag 139) over 128k AAC (itag 140) */
+    bool grid_view;       /* true = YouTube-style thumbnail preview grid, false = classic list */
     bool check_updates;   /* check GitHub Releases on launch */
     bool ext_tab;         /* show extra preferences tab */
 } Mac9Prefs;

@@ -76,6 +76,7 @@ if(AURA_MACOS9)
         src/app/qt_stream.c
         src/app/rec_ipc.c
         src/app/rec_player.c
+        src/app/thumb_cache.c
         src/app/updater_parse.c
         src/app/updater_mac.c
         src/platform/macos9/net_ot.c
@@ -85,7 +86,7 @@ if(AURA_MACOS9)
         ${CMAKE_CURRENT_BINARY_DIR}/mac9tube_vers.r
         CREATOR M9TB)
     target_sources(Mac9Tube PRIVATE $<TARGET_OBJECTS:m9t_fastmem>)
-    target_include_directories(Mac9Tube PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_include_directories(Mac9Tube PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party)
     target_compile_options(Mac9Tube PRIVATE -O2)
     target_compile_definitions(Mac9Tube PRIVATE AU_HEAP_ZONE=1 MAC9TUBE_MACOS9=1)
     set_source_files_properties(${CMAKE_SOURCE_DIR}/src/app/main.c PROPERTIES

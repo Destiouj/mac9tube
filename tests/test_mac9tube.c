@@ -38,6 +38,7 @@ static void test_search_parse(void)
         "\"lengthText\":{\"simpleText\":\"4:01\"}}},"
         "{\"playlistRenderer\":{\"playlistId\":\"PLMC9KNkIncKtPzgY-5rmhvj7fax8fdxoj\","
         "\"title\":{\"simpleText\":\"Best Classic Hits\"},"
+        "\"thumbnails\":[{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg\"}]}],"
         "\"longBylineText\":{\"runs\":[{\"text\":\"MusicMix\"}]},"
         "\"videoCount\":\"42\"}},"
         "{\"lockupViewModel\":{\"contentId\":\"OLAK5uy_n0123456789abcdef\","
@@ -59,6 +60,7 @@ static void test_search_parse(void)
     CHECK(strcmp(res.items[0].duration, "4:01") == 0);
     CHECK(res.items[1].is_playlist);
     CHECK(strcmp(res.items[1].playlist_id, "PLMC9KNkIncKtPzgY-5rmhvj7fax8fdxoj") == 0);
+    CHECK(strcmp(res.items[1].video_id, "dQw4w9WgXcQ") == 0);
     CHECK(strcmp(res.items[1].title, "Best Classic Hits") == 0);
     CHECK(strcmp(res.items[1].author, "MusicMix") == 0);
     CHECK(strcmp(res.items[1].duration, "42 vid") == 0);

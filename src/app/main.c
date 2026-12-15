@@ -18,6 +18,7 @@
 #include "qt_stream.h"
 #include "rec_ipc.h"
 #include "rec_player.h"
+#include "thumb_cache.h"
 #include "updater.h"
 #include "version.h"
 #include "yt_innertube.h"
@@ -35,6 +36,14 @@ enum {
     kWinH = 540,
     kRowH = 20,
     kVisibleRows = 12,
+    kGridCols = 3,
+    kGridVisibleRows = 2,
+    kGridPadX = 6,
+    kGridPadY = 4,
+    kGridGapX = 6,
+    kGridGapY = 4,
+    kGridCellW = 190,
+    kGridCellH = 114,
 
     kMenuApple = 128,
     kMenuFile = 129,
@@ -70,7 +79,8 @@ enum {
     kOptAutoNext = 11,
     kOptRamFull = 12,
     kOptRecordilla = 13,
-    kOptLowBwAudio = 14
+    kOptLowBwAudio = 14,
+    kOptGridView = 16
 };
 
 typedef struct NowStreamMeta {
@@ -101,6 +111,7 @@ typedef struct App {
     AuRootStore *roots;
     LocalProxy *proxy;
     YtClient *yt;
+    ThumbCache *thumbs;
 
     /* Window & Controls */
     WindowPtr win;
@@ -246,6 +257,31 @@ static void sync_menus(void)
         CheckItem(om, kOptRamFull, g_app.prefs.buffer_full_ram);
         CheckItem(om, kOptRecordilla, g_app.prefs.use_recordilla);
         CheckItem(om, kOptLowBwAudio, g_app.prefs.low_bw_audio);
+        CheckItem(om, kOptGridView, g_app.prefs.grid_view);
+    }
+}
+
+static void on_thumb_ready(void)
+{
+    if (g_app.prefs.grid_view)
+        inval_window_rect(&g_app.list_body_rect);
+}
+
+static void ensure_index_visible(int idx)
+{
+    if (idx < 0 || idx >= g_app.results.count)
+        return;
+    if (g_app.prefs.grid_view) {
+        int r = idx / kGridCols;
+        if (r < g_app.scroll_top)
+            g_app.scroll_top = r;
+        else if (r >= g_app.scroll_top + kGridVisibleRows)
+            g_app.scroll_top = r - kGridVisibleRows + 1;
+    } else {
+        if (idx < g_app.scroll_top)
+            g_app.scroll_top = idx;
+        else if (idx >= g_app.scroll_top + kVisibleRows)
+            g_app.scroll_top = idx - kVisibleRows + 1;
     }
 }
 
@@ -253,7 +289,13 @@ static void update_scrollbar(void)
 {
     if (!g_app.ctl_scroll)
         return;
-    int max_top = g_app.results.count - kVisibleRows;
+    int max_top;
+    if (g_app.prefs.grid_view) {
+        int total_rows = (g_app.results.count + kGridCols - 1) / kGridCols;
+        max_top = total_rows - kGridVisibleRows;
+    } else {
+        max_top = g_app.results.count - kVisibleRows;
+    }
     if (max_top < 0)
         max_top = 0;
     if (g_app.scroll_top > max_top)
@@ -274,10 +316,7 @@ static void play_track_at(int idx)
     if (idx < 0 || idx >= g_app.results.count)
         return;
     g_app.selected_idx = idx;
-    if (idx < g_app.scroll_top)
-        g_app.scroll_top = idx;
-    else if (idx >= g_app.scroll_top + kVisibleRows)
-        g_app.scroll_top = idx - kVisibleRows + 1;
+    ensure_index_visible(idx);
     update_scrollbar();
     inval_window_rect(&g_app.list_body_rect);
     const YtSearchItem *it = &g_app.results.items[idx];
@@ -391,6 +430,7 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
 static void on_search_done(void *ctx, const YtSearchResult *res)
 {
     (void)ctx;
+    thumb_cache_cancel_pending(g_app.thumbs);
     if (!res->ok) {
         g_app.results.count = 0;
         g_app.selected_idx = -1;
@@ -452,6 +492,7 @@ static void start_resolve_video(const char *vid, const char *hint_title, int idx
     qt_stream_stop(g_app.qt);
     rec_player_stop(g_app.rec);
     g_app.playing_idx = idx;
+    inval_window_rect(&g_app.list_body_rect);
     if (hint_title && hint_title[0])
         snprintf(g_app.now_title, sizeof g_app.now_title, "%s", hint_title);
     else
@@ -548,6 +589,8 @@ static void do_stop(void)
     qt_stream_stop(g_app.qt);
     rec_player_stop(g_app.rec);
     memset(&g_app.now_meta, 0, sizeof g_app.now_meta);
+    g_app.playing_idx = -1;
+    inval_window_rect(&g_app.list_body_rect);
     set_banner("Stopped.");
     rec_ipc_stop();
     info_win_invalidate();
@@ -630,8 +673,185 @@ static void draw_truncated(const char *s, short x, short y, short max_w)
     DrawString(ps);
 }
 
+static void draw_results_grid(void)
+{
+    RGBColor page_bg = {0xF4F4, 0xF5F5, 0xF8F8};
+    RGBColor card_bg = {0xFFFF, 0xFFFF, 0xFFFF};
+    RGBColor card_sel_bg = {0xE3E3, 0xEFEF, 0xFFFF};
+    RGBColor card_border = {0xD2D2, 0xD6D6, 0xDEDE};
+    RGBColor sel_border = {0x2828, 0x6464, 0xC8C8};
+    RGBColor border = {0x8888, 0x8888, 0x8888};
+    RGBColor thumb_ph = {0x2222, 0x2525, 0x2A2A};
+    RGBColor thumb_frame = {0x4444, 0x4848, 0x5050};
+    RGBColor badge_bg = {0x1414, 0x1414, 0x1414};
+    RGBColor pl_bg = {0x1C1C, 0x3535, 0x6464};
+    RGBColor play_bg = {0xCCCC, 0x1818, 0x1E1E};
+    RGBColor gray = {0x5A5A, 0x5E5E, 0x6666};
+    RGBColor dim_ph = {0x9999, 0xA0A0, 0xAAAA};
+    RGBColor white = {0xFFFF, 0xFFFF, 0xFFFF};
+    RGBColor black = {0, 0, 0};
+
+    RGBBackColor(&page_bg);
+    EraseRect(&g_app.list_body_rect);
+
+    if (g_app.results.count == 0) {
+        TextFont(3);
+        TextSize(10);
+        TextFace(0);
+        RGBForeColor(&gray);
+        draw_truncated("Search, paste a video URL, or paste a playlist URL above.",
+                       (short)(g_app.list_body_rect.left + 12), (short)(g_app.list_body_rect.top + 24),
+                       (short)(g_app.list_body_rect.right - g_app.list_body_rect.left - 24));
+    } else {
+        short origin_x = (short)(g_app.list_body_rect.left + 1 + kGridPadX);
+        short origin_y = (short)(g_app.list_body_rect.top + 1 + kGridPadY);
+
+        for (int row = 0; row < kGridVisibleRows; row++) {
+            for (int col = 0; col < kGridCols; col++) {
+                int idx = (g_app.scroll_top + row) * kGridCols + col;
+                if (idx >= g_app.results.count)
+                    break;
+
+                const YtSearchItem *it = &g_app.results.items[idx];
+                bool sel = (idx == g_app.selected_idx);
+                bool playing = (idx == g_app.playing_idx);
+
+                Rect card;
+                card.left = (short)(origin_x + col * (kGridCellW + kGridGapX));
+                card.top = (short)(origin_y + row * (kGridCellH + kGridGapY));
+                card.right = (short)(card.left + kGridCellW);
+                card.bottom = (short)(card.top + kGridCellH);
+
+                RGBBackColor(sel ? &card_sel_bg : &card_bg);
+                EraseRect(&card);
+
+                /* 16:9 thumbnail box (148 x 83) centered at top of card */
+                Rect tr;
+                tr.left = (short)(card.left + (kGridCellW - THUMB_W) / 2);
+                tr.top = (short)(card.top + 3);
+                tr.right = (short)(tr.left + THUMB_W);
+                tr.bottom = (short)(tr.top + THUMB_H);
+
+                bool drew_thumb = false;
+                if (it->video_id[0]) {
+                    drew_thumb = thumb_cache_draw(g_app.thumbs, it->video_id, &tr);
+                    if (!drew_thumb)
+                        thumb_cache_request(g_app.thumbs, it->video_id);
+                }
+                if (!drew_thumb) {
+                    RGBBackColor(&thumb_ph);
+                    EraseRect(&tr);
+                    TextFont(3);
+                    TextSize(9);
+                    TextFace(0);
+                    RGBForeColor(&dim_ph);
+                    const char *ph_lbl = it->is_playlist ? "PLAYLIST" : "...";
+                    Str255 pph;
+                    to_pstr(ph_lbl, pph);
+                    short pw = StringWidth(pph);
+                    MoveTo((short)((tr.left + tr.right - pw) / 2), (short)((tr.top + tr.bottom) / 2 + 3));
+                    DrawString(pph);
+                }
+
+                RGBForeColor(&thumb_frame);
+                FrameRect(&tr);
+
+                /* Bottom-right duration / playlist badge */
+                char badge[24] = {0};
+                if (it->is_playlist) {
+                    if (it->duration[0] && strcmp(it->duration, "LIST") != 0)
+                        snprintf(badge, sizeof badge, "PL %s", it->duration);
+                    else
+                        snprintf(badge, sizeof badge, "PLAYLIST");
+                } else if (it->duration[0]) {
+                    snprintf(badge, sizeof badge, "%s", it->duration);
+                }
+                if (badge[0]) {
+                    TextFont(3);
+                    TextSize(9);
+                    TextFace(bold);
+                    Str255 bp;
+                    to_pstr(badge, bp);
+                    short bw = StringWidth(bp);
+                    Rect br;
+                    br.right = (short)(tr.right - 3);
+                    br.left = (short)(br.right - bw - 6);
+                    br.bottom = (short)(tr.bottom - 3);
+                    br.top = (short)(br.bottom - 12);
+                    if (br.left < tr.left + 2)
+                        br.left = (short)(tr.left + 2);
+                    RGBBackColor(it->is_playlist ? &pl_bg : &badge_bg);
+                    EraseRect(&br);
+                    RGBForeColor(&white);
+                    MoveTo((short)(br.left + 3), (short)(br.bottom - 2));
+                    DrawString(bp);
+                }
+
+                /* Top-left PLAYING pill on active track */
+                if (playing) {
+                    TextFont(3);
+                    TextSize(9);
+                    TextFace(bold);
+                    Str255 pp;
+                    to_pstr("PLAYING", pp);
+                    short pw = StringWidth(pp);
+                    Rect pr;
+                    pr.left = (short)(tr.left + 3);
+                    pr.top = (short)(tr.top + 3);
+                    pr.right = (short)(pr.left + pw + 6);
+                    pr.bottom = (short)(pr.top + 12);
+                    RGBBackColor(&play_bg);
+                    EraseRect(&pr);
+                    RGBForeColor(&white);
+                    MoveTo((short)(pr.left + 3), (short)(pr.bottom - 2));
+                    DrawString(pp);
+                }
+
+                /* Title + Channel below thumbnail */
+                RGBBackColor(sel ? &card_sel_bg : &card_bg);
+                TextFont(3);
+                TextSize(9);
+                TextFace(bold);
+                RGBForeColor(&black);
+                draw_truncated(it->title, (short)(card.left + 5), (short)(tr.bottom + 11), (short)(kGridCellW - 10));
+
+                TextFace(0);
+                RGBForeColor(&gray);
+                draw_truncated(it->author, (short)(card.left + 5), (short)(tr.bottom + 22), (short)(kGridCellW - 10));
+
+                /* Card border (2px blue highlight when selected) */
+                if (sel) {
+                    RGBForeColor(&sel_border);
+                    FrameRect(&card);
+                    InsetRect(&card, 1, 1);
+                    FrameRect(&card);
+                } else {
+                    RGBForeColor(&card_border);
+                    FrameRect(&card);
+                }
+            }
+        }
+
+        /* Pre-fetch the next row immediately below the visible viewport for snappy scrolling */
+        int next_start = (g_app.scroll_top + kGridVisibleRows) * kGridCols;
+        for (int i = next_start; i < next_start + kGridCols && i < g_app.results.count; i++) {
+            if (g_app.results.items[i].video_id[0])
+                thumb_cache_request(g_app.thumbs, g_app.results.items[i].video_id);
+        }
+    }
+
+    RGBForeColor(&border);
+    FrameRect(&g_app.list_rect);
+    ForeColor(blackColor);
+    BackColor(whiteColor);
+}
+
 static void draw_results_list(void)
 {
+    if (g_app.prefs.grid_view) {
+        draw_results_grid();
+        return;
+    }
     RGBColor white = {0xFFFF, 0xFFFF, 0xFFFF};
     RGBColor alt = {0xF3F3, 0xF5F5, 0xFAFA};
     RGBColor border = {0x8888, 0x8888, 0x8888};
@@ -773,7 +993,9 @@ static void on_ext_play(int item_idx, bool load_all)
         g_app.results.count = n;
         g_app.selected_idx = item_idx;
         g_app.playing_idx = -1;
-        g_app.scroll_top = item_idx;
+        g_app.scroll_top = 0;
+        thumb_cache_cancel_pending(g_app.thumbs);
+        ensure_index_visible(item_idx);
         update_scrollbar();
         inval_window_rect(&g_app.list_rect);
         prefs_win_close();
@@ -1214,6 +1436,15 @@ static void handle_menu(long choice)
         case kOptLowBwAudio:
             g_app.prefs.low_bw_audio = !g_app.prefs.low_bw_audio;
             break;
+        case kOptGridView: {
+            bool was_grid = g_app.prefs.grid_view;
+            g_app.prefs.grid_view = !was_grid;
+            int anchor = g_app.selected_idx >= 0 ? g_app.selected_idx : (was_grid ? g_app.scroll_top * kGridCols : g_app.scroll_top);
+            g_app.scroll_top = g_app.prefs.grid_view ? (anchor / kGridCols) : anchor;
+            update_scrollbar();
+            inval_window_rect(&g_app.list_rect);
+            break;
+        }
         default:
             changed = false;
             break;
@@ -1221,6 +1452,8 @@ static void handle_menu(long choice)
         if (changed) {
             prefs_save(&g_app.prefs);
             on_prefs_changed();
+            if (item == kOptGridView)
+                set_banner(g_app.prefs.grid_view ? "Grid View (Previews)." : "List View.");
         }
     }
     HiliteMenu(0);
@@ -1230,14 +1463,15 @@ static pascal void scroll_action(ControlHandle ctl, SInt16 part)
 {
     short v = GetControlValue(ctl);
     short mx = GetControlMaximum(ctl);
+    short page = g_app.prefs.grid_view ? kGridVisibleRows : kVisibleRows;
     if (part == inUpButton)
         v--;
     else if (part == inDownButton)
         v++;
     else if (part == inPageUp)
-        v -= kVisibleRows;
+        v -= page;
     else if (part == inPageDown)
-        v += kVisibleRows;
+        v += page;
     if (v < 0)
         v = 0;
     if (v > mx)
@@ -1320,9 +1554,29 @@ static void handle_mouse_down(EventRecord *ev)
     }
 
     if (PtInRect(pt, &g_app.list_body_rect) && g_app.results.count > 0) {
-        int row = (pt.v - (g_app.list_body_rect.top + 1)) / kRowH;
-        int idx = g_app.scroll_top + row;
-        if (row >= 0 && row < kVisibleRows && idx >= 0 && idx < g_app.results.count) {
+        int idx = -1;
+        if (g_app.prefs.grid_view) {
+            int rx = pt.h - (g_app.list_body_rect.left + 1 + kGridPadX);
+            int ry = pt.v - (g_app.list_body_rect.top + 1 + kGridPadY);
+            int step_x = kGridCellW + kGridGapX;
+            int step_y = kGridCellH + kGridGapY;
+            if (rx >= 0 && ry >= 0) {
+                int col = rx / step_x;
+                int row = ry / step_y;
+                if (col >= 0 && col < kGridCols && row >= 0 && row < kGridVisibleRows && (rx % step_x) < kGridCellW &&
+                    (ry % step_y) < kGridCellH) {
+                    int cand = (g_app.scroll_top + row) * kGridCols + col;
+                    if (cand >= 0 && cand < g_app.results.count)
+                        idx = cand;
+                }
+            }
+        } else {
+            int row = (pt.v - (g_app.list_body_rect.top + 1)) / kRowH;
+            int cand = g_app.scroll_top + row;
+            if (row >= 0 && row < kVisibleRows && cand >= 0 && cand < g_app.results.count)
+                idx = cand;
+        }
+        if (idx >= 0 && idx < g_app.results.count) {
             unsigned long now = TickCount();
             bool dbl = (idx == g_app.last_click_idx && (now - g_app.last_click_tick) <= (unsigned long)GetDblTime());
             g_app.selected_idx = idx;
@@ -1442,6 +1696,7 @@ static void init_network(void)
 
     g_app.proxy = local_proxy_new(g_app.ot, g_app.net);
     g_app.yt = yt_client_new(g_app.net);
+    g_app.thumbs = thumb_cache_new(g_app.net, on_thumb_ready);
 }
 
 int main(void)
@@ -1495,9 +1750,11 @@ int main(void)
         bool prebuf = qt_stream_is_prebuffering(g_app.qt);
         bool dl = qt_stream_is_downloading(g_app.qt);
         bool proxy_miss = local_proxy_needs_net(g_app.proxy);
+        bool vid_active = rec_vid || (qt_stream_is_playing(g_app.qt) && g_app.want_video);
+        bool thumbs_busy = g_app.prefs.grid_view && thumb_cache_busy(g_app.thumbs);
         bool urgent_net = dl || prebuf || yt_client_busy(g_app.yt) || updater_busy() || proxy_miss || rec_need_net;
         bool hot = urgent_net || playing || rec_busy || local_proxy_busy(g_app.proxy) ||
-                   (g_app.net && au_net_active(g_app.net) > 0);
+                   (thumbs_busy && !vid_active) || (g_app.net && au_net_active(g_app.net) > 0);
         EventRecord ev;
         if (WaitNextEvent(everyEvent, &ev, (urgent_net || playing) ? 0L : (hot ? 1L : 8L), NULL)) {
             if (g_app.entropy)
@@ -1579,6 +1836,9 @@ int main(void)
 
         if (g_app.yt)
             yt_client_idle(g_app.yt);
+        if (g_app.thumbs)
+            thumb_cache_idle(g_app.thumbs,
+                             g_app.prefs.grid_view && !vid_active && !yt_client_busy(g_app.yt) && !updater_busy());
         updater_idle();
         if (g_app.info_win && (now - g_app.last_info_tick) >= 60UL) {
             g_app.last_info_tick = now;
@@ -1597,6 +1857,7 @@ int main(void)
     updater_shutdown();
     rec_player_free(g_app.rec);
     qt_stream_free(g_app.qt);
+    thumb_cache_free(g_app.thumbs);
     yt_client_free(g_app.yt);
     local_proxy_free(g_app.proxy);
     if (g_app.net)
