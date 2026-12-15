@@ -1165,7 +1165,7 @@ struct YtClient {
     AuBuf resp;
     int http_status;
     char req_vid[16];
-    char visitor_data[160];
+    char visitor_data[1024];
     bool fallback_to_ios;
     YtForceClient force_client;
 
