@@ -292,13 +292,18 @@ static bool ensure_gworld(RecPlayer *p, int w, int h)
         return false;
     }
     PixMapHandle pm = GetGWorldPixMap(p->gw);
-    if (!LockPixels(pm)) {
+    if (!pm || !LockPixels(pm)) {
+        free_gworld(p);
+        return false;
+    }
+    short actual_depth = (**pm).pixelSize;
+    if (actual_depth != 16 && actual_depth != 32) {
         free_gworld(p);
         return false;
     }
     p->gw_w = w;
     p->gw_h = h;
-    p->gw_depth = depth;
+    p->gw_depth = (int)actual_depth;
     return true;
 }
 
@@ -307,6 +312,9 @@ static void blit_gworld_to_window(RecPlayer *p)
     WindowPtr aw = active_win(p);
     if (!aw || !p->gw || !p->have_frame)
         return;
+    PixMapHandle pm = GetGWorldPixMap(p->gw);
+    if (!pm || !GetPixBaseAddr(pm))
+        return;
     GrafPtr saved;
     GetPort(&saved);
     SetPort((GrafPtr)aw);
@@ -314,7 +322,7 @@ static void blit_gworld_to_window(RecPlayer *p)
     BackColor(whiteColor);
     Rect src;
     SetRect(&src, 0, 0, (short)p->gw_w, (short)p->gw_h);
-    CopyBits(&((GrafPtr)p->gw)->portBits, &((GrafPtr)aw)->portBits, &src, &p->vid_dst_rect, srcCopy, NULL);
+    CopyBits((BitMap *)*pm, &((GrafPtr)aw)->portBits, &src, &p->vid_dst_rect, srcCopy, NULL);
     SetPort(saved);
 }
 
@@ -1008,21 +1016,23 @@ static void step_playing(RecPlayer *p)
                             int gw_h = p->vid_dst_rect.bottom - p->vid_dst_rect.top;
                             if (ensure_gworld(p, gw_w, gw_h)) {
                                 PixMapHandle pm = GetGWorldPixMap(p->gw);
-                                Ptr base = GetPixBaseAddr(pm);
-                                int stride = (**pm).rowBytes & 0x3FFF;
-                                if (p->gw_depth == 16)
-                                    vid_blit_rgb16(&frame, (uint16_t *)base, stride, gw_w, gw_h);
-                                else
-                                    vid_blit_rgb32(&frame, (uint32_t *)base, stride, gw_w, gw_h);
-                                p->have_frame = true;
-                                p->last_paint_tick = now_tick;
-                                if (p->seek_wait_video) {
-                                    p->seek_wait_video = false;
-                                    p->vclock_start_tick = now_tick;
-                                    if (p->seek_aud_target_ms >= 0)
-                                        p->seek_aud_target_ms = (int32_t)s->pts_ms;
+                                Ptr base = pm ? GetPixBaseAddr(pm) : NULL;
+                                int stride = pm ? ((**pm).rowBytes & 0x3FFF) : 0;
+                                if (base && stride > 0) {
+                                    if (p->gw_depth == 16)
+                                        vid_blit_rgb16(&frame, (uint16_t *)base, stride, gw_w, gw_h);
+                                    else
+                                        vid_blit_rgb32(&frame, (uint32_t *)base, stride, gw_w, gw_h);
+                                    p->have_frame = true;
+                                    p->last_paint_tick = now_tick;
+                                    if (p->seek_wait_video) {
+                                        p->seek_wait_video = false;
+                                        p->vclock_start_tick = now_tick;
+                                        if (p->seek_aud_target_ms >= 0)
+                                            p->seek_aud_target_ms = (int32_t)s->pts_ms;
+                                    }
+                                    blit_gworld_to_window(p);
                                 }
-                                blit_gworld_to_window(p);
                             }
                         }
                     } else if (stream_buf_eof(p->v_sb, s->offset)) {

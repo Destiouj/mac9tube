@@ -6,6 +6,7 @@
 #include <Multiverse.h>
 
 #include "core/core.h"
+#include "media/vid_dec.h"
 #include "net/net.h"
 #include "net/roots.h"
 #include "platform/macos9/appearance.h"
@@ -89,17 +90,18 @@ enum {
     kDbgNetMem = 4,
     kDbgStreamState = 5,
     kDbgTraceHdrs = 6,
-    kDbgClientAuto = 8,
-    kDbgClientProd = 9,
-    kDbgClientIosOpus = 10,
-    kDbgClientAndroid = 11,
-    kDbgRetryProd = 13,
-    kDbgCloseIdle = 14,
-    kDbgClearDns = 15,
-    kDbgClearThumbs = 16,
-    kDbgCopyReport = 18,
-    kDbgSaveLog = 19,
-    kDbgClearLog = 20
+    kDbgNoAltiVec = 7,
+    kDbgClientAuto = 9,
+    kDbgClientProd = 10,
+    kDbgClientIosOpus = 11,
+    kDbgClientAndroid = 12,
+    kDbgRetryProd = 14,
+    kDbgCloseIdle = 15,
+    kDbgClearDns = 16,
+    kDbgClearThumbs = 17,
+    kDbgCopyReport = 19,
+    kDbgSaveLog = 20,
+    kDbgClearLog = 21
 };
 
 typedef struct NowStreamMeta {
@@ -288,6 +290,7 @@ static void sync_menus(void)
         CheckItem(dm, kDbgShowLog, dbg_win_is_open());
         CheckItem(dm, kDbgVerbose, dbg_verbose());
         CheckItem(dm, kDbgTraceHdrs, g_app.net && au_net_trace_headers(g_app.net));
+        CheckItem(dm, kDbgNoAltiVec, vid_dec_get_force_scalar());
         YtForceClient fc = yt_client_get_force(g_app.yt);
         CheckItem(dm, kDbgClientAuto, fc == YT_CLIENT_AUTO);
         CheckItem(dm, kDbgClientProd, fc == YT_CLIENT_IOS_PRODUCER);
@@ -1459,7 +1462,9 @@ static void dbg_dump_net_mem(void)
 {
     unsigned long fmem_kb = (unsigned long)(FreeMem() / 1024L);
     unsigned long tmem_kb = (unsigned long)(TempFreeMem() / 1024L);
-    dbg_log("MEM", "AppFree=%lu KB, TempFree=%lu KB", fmem_kb, tmem_kb);
+    dbg_log("MEM", "AppFree=%lu KB, TempFree=%lu KB | ppcf=0x%lX AVCDec=%d(0x%lX) AltiVec=%d sp%%16=%lu", fmem_kb,
+            tmem_kb, vid_dec_ppcf_flags(), vid_dec_has_avcdeclib() ? 1 : 0, vid_dec_avc_version(),
+            vid_dec_has_altivec() ? 1 : 0, vid_dec_sp_mod16());
     if (g_app.net) {
         AuDnsStats ds;
         au_net_dns_stats(g_app.net, &ds);
@@ -1645,6 +1650,13 @@ static void handle_menu(long choice)
                 au_net_set_trace_headers(g_app.net, on);
                 dbg_log("NET", "HTTP header tracing: %s", on ? "ON" : "OFF");
             }
+            break;
+        case kDbgNoAltiVec:
+            vid_dec_set_force_scalar(!vid_dec_get_force_scalar());
+            dbg_log("CPU", "AVCDecLib AltiVec: %s (force_scalar=%d)", vid_dec_has_altivec() ? "ON" : "OFF",
+                    vid_dec_get_force_scalar() ? 1 : 0);
+            set_banner(vid_dec_get_force_scalar() ? "Debug: H.264 AltiVec disabled (scalar)."
+                                                  : "Debug: H.264 AltiVec auto.");
             break;
         case kDbgClientAuto:
             yt_client_set_force(g_app.yt, YT_CLIENT_AUTO);
@@ -1978,6 +1990,8 @@ int main(void)
     prefs_load(&g_app.prefs);
     qt_stream_init();
     rec_player_global_init();
+    dbg_log("CPU", "ppcf=0x%lX AVCDecLib=%d (v0x%lX) AltiVec=%d sp%%16=%lu", vid_dec_ppcf_flags(),
+            vid_dec_has_avcdeclib() ? 1 : 0, vid_dec_avc_version(), vid_dec_has_altivec() ? 1 : 0, vid_dec_sp_mod16());
     init_network();
     if (!init_window())
         return 1;

@@ -114,6 +114,7 @@ resource 'MENU' (133) {
 		"Network & Memory Snapshot", noIcon, noKey, noMark, plain;
 		"Stream & Player State", noIcon, noKey, noMark, plain;
 		"HTTP Header Tracing", noIcon, noKey, noMark, plain;
+		"Disable AltiVec (Scalar H.264)", noIcon, noKey, noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Client: Auto (Default)", noIcon, noKey, noMark, plain;
 		"Client: IOS_PRODUCER (Seek-Safe)", noIcon, noKey, noMark, plain;

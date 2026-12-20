@@ -46,7 +46,8 @@ void vid_blit_init(void)
 
 void vid_blit_rgb16(const VidFrame *f, uint16_t *dst, int dst_stride_bytes, int dst_w, int dst_h)
 {
-    if (!f || !f->y || !f->u || !f->v || !dst || dst_w <= 0 || dst_h <= 0 || f->width <= 0 || f->height <= 0)
+    if (!f || !f->y || !f->u || !f->v || !dst || dst_w <= 0 || dst_h <= 0 || f->width <= 0 || f->height <= 0 ||
+        f->y_stride < f->width || f->uv_stride < (f->width >> 1) || dst_stride_bytes < dst_w * 2)
         return;
     if (!g_blit_ready)
         vid_blit_init();
@@ -109,6 +110,8 @@ void vid_blit_rgb16(const VidFrame *f, uint16_t *dst, int dst_stride_bytes, int 
         uint32_t sx_fp = 0;
         for (int x = 0; x < dst_w; x++) {
             int sx = (int)(sx_fp >> 16);
+            if (sx >= f->width)
+                sx = f->width - 1;
             int cb = up[sx >> 1];
             int cr = vp[sx >> 1];
             int yv = g_y_tab[yp[sx]];
@@ -123,7 +126,8 @@ void vid_blit_rgb16(const VidFrame *f, uint16_t *dst, int dst_stride_bytes, int 
 
 void vid_blit_rgb32(const VidFrame *f, uint32_t *dst, int dst_stride_bytes, int dst_w, int dst_h)
 {
-    if (!f || !f->y || !f->u || !f->v || !dst || dst_w <= 0 || dst_h <= 0 || f->width <= 0 || f->height <= 0)
+    if (!f || !f->y || !f->u || !f->v || !dst || dst_w <= 0 || dst_h <= 0 || f->width <= 0 || f->height <= 0 ||
+        f->y_stride < f->width || f->uv_stride < (f->width >> 1) || dst_stride_bytes < dst_w * 4)
         return;
     if (!g_blit_ready)
         vid_blit_init();
@@ -186,6 +190,8 @@ void vid_blit_rgb32(const VidFrame *f, uint32_t *dst, int dst_stride_bytes, int 
         uint32_t sx_fp = 0;
         for (int x = 0; x < dst_w; x++) {
             int sx = (int)(sx_fp >> 16);
+            if (sx >= f->width)
+                sx = f->width - 1;
             int cb = up[sx >> 1];
             int cr = vp[sx >> 1];
             int yv = g_y_tab[yp[sx]];

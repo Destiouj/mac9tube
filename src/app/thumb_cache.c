@@ -420,11 +420,15 @@ bool thumb_cache_draw(ThumbCache *tc, const char *video_id, const Rect *dst_rect
     if (!port)
         return false;
 
+    PixMapHandle pm = GetGWorldPixMap(e->gw);
+    if (!pm || !GetPixBaseAddr(pm))
+        return false;
+
     ForeColor(blackColor);
     BackColor(whiteColor);
     Rect src;
     SetRect(&src, 0, 0, THUMB_W, THUMB_H);
-    CopyBits(&((GrafPtr)e->gw)->portBits, &port->portBits, &src, dst_rect, srcCopy, NULL);
+    CopyBits((BitMap *)*pm, &port->portBits, &src, dst_rect, srcCopy, NULL);
     return true;
 }
 

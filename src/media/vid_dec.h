@@ -29,6 +29,11 @@ typedef struct VidDec VidDec;
 void vid_dec_global_init(void);
 bool vid_dec_has_avcdeclib(void);
 bool vid_dec_has_altivec(void);
+unsigned long vid_dec_avc_version(void);
+unsigned long vid_dec_ppcf_flags(void);
+unsigned long vid_dec_sp_mod16(void);
+bool vid_dec_get_force_scalar(void);
+void vid_dec_set_force_scalar(bool force_scalar);
 
 /* Opens a decoder instance from an MP4 'avcC' payload. */
 VidDec *vid_dec_open(const uint8_t *avcC, size_t avcC_len);

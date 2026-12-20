@@ -107,15 +107,13 @@ static bool snd_bind(void)
 
 /* Interrupt-safe state block (locked via HoldMemory so VM never faults it). */
 typedef struct AudCbState {
-    volatile uint32_t done_mask;
+    volatile uint8_t slot_done[kAudHwBufs];
     volatile uint32_t played_frames;
     volatile uint32_t generation;
     uint32_t reserved;
 } AudCbState;
 
-/* Pointer to active AudCbState stored in SndChannel's userInfo (offset 8 on Classic Mac OS).
- * Even safer: Recordilla runs one active player at a time, so keep a volatile pointer
- * cleared before SndDisposeChannel(). */
+/* Pointer to active AudCbState held in physical RAM via HoldMemory. */
 static AudCbState *volatile g_active_cb = NULL;
 
 static pascal void snd_callback_proc(RecSndChanPtr chan, RecSndCommand *cmd)
@@ -129,7 +127,7 @@ static pascal void snd_callback_proc(RecSndChanPtr chan, RecSndCommand *cmd)
     if (gen != st->generation || slot >= kAudHwBufs)
         return;
     st->played_frames += (uint32_t)cmd->param2;
-    st->done_mask |= (1u << slot);
+    st->slot_done[slot] = 1;
     snd_barrier();
 }
 #endif
@@ -156,6 +154,11 @@ struct AudMac {
     RecUPP cb_upp;
     AudCbState *cb_state;
     bool cb_held;
+    bool glob_held;
+    bool upp_held;
+    bool code_held;
+    bool hdrs_held;
+    bool buf_held[kAudHwBufs];
     bool slot_busy[kAudHwBufs];
     RecExtSoundHeader hdrs[kAudHwBufs];
     int16_t *hw_bufs[kAudHwBufs];
@@ -183,6 +186,16 @@ AudMac *aud_mac_open(uint32_t sample_rate)
     am->cb_state->generation = 1;
     if (HoldMemory(am->cb_state, sizeof *am->cb_state) == noErr)
         am->cb_held = true;
+    if (HoldMemory((void *)&g_active_cb, sizeof g_active_cb) == noErr)
+        am->glob_held = true;
+    /* Hold both the PPC CFM transition vector and the callback's machine code so
+     * hardware Sound Manager interrupts never page-fault when Virtual Memory is ON. */
+    void *tvect = (void *)snd_callback_proc;
+    void *code_ptr = *(void *const *)tvect;
+    if (HoldMemory(tvect, 16u) == noErr && code_ptr && HoldMemory(code_ptr, 1024u) == noErr)
+        am->code_held = true;
+    if (HoldMemory(am->hdrs, sizeof am->hdrs) == noErr)
+        am->hdrs_held = true;
     g_active_cb = am->cb_state;
     snd_barrier();
 
@@ -191,6 +204,8 @@ AudMac *aud_mac_open(uint32_t sample_rate)
         aud_mac_close(am);
         return NULL;
     }
+    if (HoldMemory(am->cb_upp, 32u) == noErr)
+        am->upp_held = true;
 
     OSErr err = SND.SndNewChannel(&am->chan, kRecSampledSynth, kRecInitStereo, am->cb_upp);
     if (err != noErr || !am->chan) {
@@ -198,8 +213,11 @@ AudMac *aud_mac_open(uint32_t sample_rate)
         return NULL;
     }
 
+    size_t hw_bytes = (size_t)kAudHwFrames * 2u * sizeof(int16_t);
     for (int i = 0; i < kAudHwBufs; i++) {
-        am->hw_bufs[i] = au_calloc((size_t)kAudHwFrames * 2u * sizeof(int16_t));
+        am->hw_bufs[i] = au_calloc(hw_bytes);
+        if (HoldMemory(am->hw_bufs[i], (unsigned long)hw_bytes) == noErr)
+            am->buf_held[i] = true;
         memset(&am->hdrs[i], 0, sizeof am->hdrs[i]);
         am->hdrs[i].samplePtr = (uint32_t)(uintptr_t)am->hw_bufs[i];
         am->hdrs[i].numChannels = 2;
@@ -224,17 +242,37 @@ void aud_mac_close(AudMac *am)
         SND.SndDisposeChannel(am->chan, true);
         am->chan = NULL;
     }
-    if (am->cb_upp && SND.DisposeRoutineDescriptor) {
-        SND.DisposeRoutineDescriptor(am->cb_upp);
+    if (am->cb_upp) {
+        if (am->upp_held)
+            UnholdMemory(am->cb_upp, 32u);
+        if (SND.DisposeRoutineDescriptor)
+            SND.DisposeRoutineDescriptor(am->cb_upp);
         am->cb_upp = NULL;
     }
+    if (am->code_held) {
+        void *tvect = (void *)snd_callback_proc;
+        void *code_ptr = *(void *const *)tvect;
+        if (code_ptr)
+            UnholdMemory(code_ptr, 1024u);
+        UnholdMemory(tvect, 16u);
+    }
+    if (am->glob_held)
+        UnholdMemory((void *)&g_active_cb, sizeof g_active_cb);
+    if (am->hdrs_held)
+        UnholdMemory(am->hdrs, sizeof am->hdrs);
     if (am->cb_state) {
         if (am->cb_held)
             UnholdMemory(am->cb_state, sizeof *am->cb_state);
         au_free(am->cb_state);
     }
-    for (int i = 0; i < kAudHwBufs; i++)
-        au_free(am->hw_bufs[i]);
+    size_t hw_bytes = (size_t)kAudHwFrames * 2u * sizeof(int16_t);
+    for (int i = 0; i < kAudHwBufs; i++) {
+        if (am->hw_bufs[i]) {
+            if (am->buf_held[i])
+                UnholdMemory(am->hw_bufs[i], (unsigned long)hw_bytes);
+            au_free(am->hw_bufs[i]);
+        }
+    }
 #endif
     au_free(am->ring);
     au_free(am);
@@ -269,13 +307,11 @@ void aud_mac_idle(AudMac *am)
     if (!am->chan || !am->cb_state)
         return;
 
-    /* Harvest completed hardware buffers from interrupt state */
-    uint32_t done = am->cb_state->done_mask;
-    if (done) {
-        am->cb_state->done_mask &= ~done;
-        for (int i = 0; i < kAudHwBufs; i++) {
-            if (done & (1u << i))
-                am->slot_busy[i] = false;
+    /* Harvest completed hardware buffers from interrupt state (lock-free per-slot byte) */
+    for (int i = 0; i < kAudHwBufs; i++) {
+        if (am->cb_state->slot_done[i]) {
+            am->cb_state->slot_done[i] = 0;
+            am->slot_busy[i] = false;
         }
     }
     uint32_t played = am->cb_state->played_frames;
@@ -323,6 +359,8 @@ void aud_mac_idle(AudMac *am)
         ccmd.param1 = (int16_t)(((am->cb_state->generation & 0x0FFFu) << 4) | (uint32_t)i);
         ccmd.param2 = (int32_t)take;
 
+        am->cb_state->slot_done[i] = 0;
+        snd_barrier();
         if (SND.SndDoCommand(am->chan, &bcmd, true) == noErr && SND.SndDoCommand(am->chan, &ccmd, true) == noErr) {
             am->slot_busy[i] = true;
             am->total_queued_frames += (uint64_t)take;
@@ -371,7 +409,8 @@ void aud_mac_flush(AudMac *am, uint32_t new_base_ms)
         am->cb_state->generation = (am->cb_state->generation + 1u) & 0x0FFFu;
         if (am->cb_state->generation == 0)
             am->cb_state->generation = 1;
-        am->cb_state->done_mask = 0;
+        for (int i = 0; i < kAudHwBufs; i++)
+            am->cb_state->slot_done[i] = 0;
         am->cb_state->played_frames = 0;
         snd_barrier();
     }

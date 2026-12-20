@@ -24,7 +24,11 @@ typedef long (*AvcSetSkipFn)(AVCDecContext *c, long skip_loop_filter, long skip_
 static struct {
     bool tried;
     bool ok;
+    bool hw_altivec;
     bool altivec;
+    bool force_scalar;
+    unsigned long ppcf;
+    unsigned long sp_mod16;
     unsigned long ver;
     AvcVersionFn version;
     AvcInitFn init;
@@ -75,9 +79,15 @@ void vid_dec_global_init(void)
         return;
     AVC.tried = true;
 
+    /* gestaltPowerPCProcessorFeatures ('ppcf'):
+     *   bit 0 (0x01) = gestaltPowerPCHasGraphicsInstructions (G3/603/604 — NOT AltiVec!)
+     *   bit 4 (0x10) = gestaltPowerPCHasVectorInstructions (AltiVec — G4/G5 only) */
     long ppcf = 0;
-    if (Gestalt('ppcf', &ppcf) == noErr && (ppcf & 1L) != 0)
-        AVC.altivec = true;
+    if (Gestalt('ppcf', &ppcf) == noErr) {
+        AVC.ppcf = (unsigned long)ppcf;
+        if ((AVC.ppcf & (1UL << 4)) != 0)
+            AVC.hw_altivec = true;
+    }
 
     ConnectionID conn;
     Ptr main_addr = NULL;
@@ -102,10 +112,20 @@ void vid_dec_global_init(void)
     cb.alloc = avc_alloc_16;
     cb.release = avc_free_16;
     unsigned long sp = 0;
-    unsigned long flags = AVC.altivec ? AVCDEC_FLAG_ALTIVEC : 0UL;
-    if (AVC.init(&cb, flags, &sp) != 0)
+    bool use_av = AVC.hw_altivec && !AVC.force_scalar;
+    if (AVC.init(&cb, use_av ? AVCDEC_FLAG_ALTIVEC : 0UL, &sp) != 0)
         return;
+    AVC.sp_mod16 = sp;
 
+    /* AVCDecLib AltiVec requires 16-byte stack alignment (sp_mod16 == 0); if misaligned,
+     * immediately drop to scalar mode so stvx/lvx cannot corrupt the stack on real G4 hardware. */
+    if (use_av && (sp & 15UL) != 0) {
+        use_av = false;
+        if (AVC.init(&cb, 0UL, &sp) != 0)
+            return;
+    }
+
+    AVC.altivec = use_av;
     AVC.ver = AVC.version ? AVC.version() : 0;
     AVC.ok = true;
 #endif
@@ -126,6 +146,61 @@ bool vid_dec_has_altivec(void)
     return AVC.altivec;
 #else
     return false;
+#endif
+}
+
+unsigned long vid_dec_avc_version(void)
+{
+#ifdef RECORDILLA_MACOS9
+    return AVC.ver;
+#else
+    return 0;
+#endif
+}
+
+unsigned long vid_dec_ppcf_flags(void)
+{
+#ifdef RECORDILLA_MACOS9
+    return AVC.ppcf;
+#else
+    return 0;
+#endif
+}
+
+unsigned long vid_dec_sp_mod16(void)
+{
+#ifdef RECORDILLA_MACOS9
+    return AVC.sp_mod16;
+#else
+    return 0;
+#endif
+}
+
+bool vid_dec_get_force_scalar(void)
+{
+#ifdef RECORDILLA_MACOS9
+    return AVC.force_scalar;
+#else
+    return false;
+#endif
+}
+
+void vid_dec_set_force_scalar(bool force_scalar)
+{
+#ifdef RECORDILLA_MACOS9
+    AVC.force_scalar = force_scalar;
+    if (AVC.ok && AVC.init) {
+        AVCDecCallbacks cb;
+        memset(&cb, 0, sizeof cb);
+        cb.alloc = avc_alloc_16;
+        cb.release = avc_free_16;
+        unsigned long sp = 0;
+        bool use_av = AVC.hw_altivec && !AVC.force_scalar && ((AVC.sp_mod16 & 15UL) == 0);
+        if (AVC.init(&cb, use_av ? AVCDEC_FLAG_ALTIVEC : 0UL, &sp) == 0)
+            AVC.altivec = use_av;
+    }
+#else
+    (void)force_scalar;
 #endif
 }
 
