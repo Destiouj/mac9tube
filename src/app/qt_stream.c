@@ -281,6 +281,8 @@ typedef struct DashSegGroup {
 struct QtStream {
     WindowPtr win;
     WindowPtr fs_win;
+    bool fs_mbar_hidden;
+    bool fs_cursor_hidden;
     AuNet *net;
     LocalProxy *proxy;
     StreamState state;
@@ -480,13 +482,79 @@ static bool finalize_dl_handle_with_moov(QtStream *q, const uint8_t *moov, size_
     return true;
 }
 
+typedef pascal void (*QtMacVoidProc)(void);
+
+static struct {
+    bool tried;
+    QtMacVoidProc HideMenuBar;
+    QtMacVoidProc ShowMenuBar;
+} g_qt_mbar;
+
+static void qt_mbar_bind(void)
+{
+    if (g_qt_mbar.tried)
+        return;
+    g_qt_mbar.tried = true;
+    static const unsigned char *const kLibs[3] = {
+        (const unsigned char *)"\pMenusLib",
+        (const unsigned char *)"\pInterfaceLib",
+        (const unsigned char *)"\pAppearanceLib"
+    };
+    for (int i = 0; i < 3; i++) {
+        ConnectionID conn;
+        Ptr main_addr = NULL;
+        Str255 err;
+        if (GetSharedLibrary((ConstStr63Param)kLibs[i], kPowerPCArch, kReferenceCFrag, &conn, &main_addr, err) != noErr)
+            continue;
+        SymClass cls;
+        Ptr p_hide = NULL, p_show = NULL;
+        if (FindSymbol(conn, (ConstStr255Param) "\pHideMenuBar", &p_hide, &cls) == noErr &&
+            FindSymbol(conn, (ConstStr255Param) "\pShowMenuBar", &p_show, &cls) == noErr && p_hide && p_show) {
+            g_qt_mbar.HideMenuBar = (QtMacVoidProc)p_hide;
+            g_qt_mbar.ShowMenuBar = (QtMacVoidProc)p_show;
+            return;
+        }
+    }
+}
+
+static void qt_fs_hide_chrome(QtStream *q)
+{
+    qt_mbar_bind();
+    if (!q->fs_mbar_hidden && g_qt_mbar.HideMenuBar) {
+        g_qt_mbar.HideMenuBar();
+        q->fs_mbar_hidden = true;
+    }
+    if (!q->fs_cursor_hidden) {
+        HideCursor();
+        q->fs_cursor_hidden = true;
+    }
+}
+
+static void qt_fs_restore_chrome(QtStream *q)
+{
+    if (q->fs_cursor_hidden) {
+        ShowCursor();
+        InitCursor();
+        q->fs_cursor_hidden = false;
+    }
+    if (q->fs_mbar_hidden) {
+        if (g_qt_mbar.ShowMenuBar)
+            g_qt_mbar.ShowMenuBar();
+        DrawMenuBar();
+        q->fs_mbar_hidden = false;
+    }
+}
+
 static void close_fs_win(QtStream *q)
 {
-    if (!q || !q->fs_win)
+    if (!q)
         return;
-    WindowPtr w = q->fs_win;
-    q->fs_win = NULL;
-    DisposeWindow(w);
+    if (q->fs_win) {
+        WindowPtr w = q->fs_win;
+        q->fs_win = NULL;
+        DisposeWindow(w);
+    }
+    qt_fs_restore_chrome(q);
     if (q->win) {
         SelectWindow(q->win);
         inval_rect(q);
@@ -824,8 +892,8 @@ static Rect compute_fitted_mc_rect(const QtStream *q, const Rect *container)
 
     long vw = q->vid_width > 0 ? q->vid_width : 16;
     long vh = q->vid_height > 0 ? q->vid_height : 9;
-    short ctrl_h = 16;
-    short pad = q->fs_win ? 8 : 2;
+    short ctrl_h = q->fs_win ? 0 : 16;
+    short pad = q->fs_win ? 0 : 2;
     short avail_w = (short)((container->right - container->left) - pad * 2);
     short avail_h = (short)((container->bottom - container->top) - pad * 2 - ctrl_h);
     if (avail_w < 64)
@@ -833,19 +901,11 @@ static Rect compute_fitted_mc_rect(const QtStream *q, const Rect *container)
     if (avail_h < 48)
         avail_h = 48;
 
-    /* In fullscreen, use 1:1 native pixel size when it fits so QuickTime
-     * blits directly without expensive CPU CopyBits scaling. */
-    long fit_w, fit_h;
-    if (q->fs_win && vw <= avail_w && vh <= avail_h) {
-        fit_w = vw;
-        fit_h = vh;
-    } else {
-        fit_w = avail_w;
-        fit_h = (fit_w * vh) / vw;
-        if (fit_h > avail_h) {
-            fit_h = avail_h;
-            fit_w = (fit_h * vw) / vh;
-        }
+    long fit_w = avail_w;
+    long fit_h = (fit_w * vh) / vw;
+    if (fit_h > avail_h) {
+        fit_h = avail_h;
+        fit_w = (fit_h * vw) / vh;
     }
     if (fit_w < 64)
         fit_w = 64;
@@ -872,18 +932,9 @@ static void draw_fs_win(QtStream *q)
     Rect bounds;
     GetWindowPortBounds(q->fs_win, &bounds);
     RGBColor black = {0, 0, 0};
-    RGBColor hint = {0x7070, 0x7070, 0x7070};
     RGBBackColor(&black);
     EraseRect(&bounds);
-    if (q->mc_rect.top > bounds.top + 18) {
-        RGBForeColor(&hint);
-        TextFont(3);
-        TextSize(9);
-        TextFace(0);
-        MoveTo((short)(bounds.left + 10), (short)(bounds.top + 14));
-        DrawString((ConstStr255Param) "\pEsc or Cmd+F to exit fullscreen");
-    }
-    if (q->state == ST_PLAYING && q->mc && q->mc_visible)
+    if (q->state == ST_PLAYING && q->mc)
         QT.MCDraw(q->mc, q->fs_win);
     ForeColor(blackColor);
     BackColor(whiteColor);
@@ -919,9 +970,10 @@ static bool attach_controller_to_window(QtStream *q, WindowPtr target, bool auto
     }
 
     q->mc = mc;
-    q->mc_visible = true;
+    bool show_bar = (target != q->fs_win);
+    q->mc_visible = show_bar;
     QT.MCSetControllerBoundsRect(q->mc, &q->mc_rect);
-    QT.MCSetVisible(q->mc, true);
+    QT.MCSetVisible(q->mc, show_bar ? true : false);
     if (auto_play && QT.MCDoAction)
         QT.MCDoAction(q->mc, kQtMcActionPlay, (void *)0x00010000L);
     if (target == q->fs_win)
@@ -941,12 +993,14 @@ void qt_stream_set_fullscreen(QtStream *q, bool on)
         return;
 
     if (on) {
-        Rect sr = qd.screenBits.bounds;
-        Rect fr = {(short)(sr.top + 20), sr.left, sr.bottom, sr.right};
-        WindowPtr fw = NewCWindow(NULL, &fr, (ConstStr255Param) "\pMac9Tube Fullscreen", true, kPlainDBoxProc,
+        qt_fs_hide_chrome(q);
+        Rect fr = qd.screenBits.bounds;
+        WindowPtr fw = NewCWindow(NULL, &fr, (ConstStr255Param) "\p", true, kPlainDBoxProc,
                                   (WindowPtr)-1, false, 0);
-        if (!fw)
+        if (!fw) {
+            qt_fs_restore_chrome(q);
             return;
+        }
         q->fs_win = fw;
         SelectWindow(fw);
         if (!attach_controller_to_window(q, fw, false)) {

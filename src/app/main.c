@@ -2010,6 +2010,8 @@ int main(void)
     g_app.running = true;
     g_app.active = true;
     unsigned long last_ctrl_tick = 0;
+    unsigned long last_ent_tick = 0;
+    unsigned long last_bg_net_tick = 0;
 
     while (g_app.running) {
         bool rec_playing = rec_player_is_playing(g_app.rec);
@@ -2082,7 +2084,7 @@ int main(void)
                 play_track_at(g_app.playing_idx + 1);
             }
         }
-        if (g_app.qt) {
+        if (g_app.qt && qt_stream_is_busy(g_app.qt)) {
             qt_stream_idle(g_app.qt);
             if (qt_stream_consume_finished(g_app.qt) && g_app.prefs.auto_next && g_app.playing_idx >= 0 &&
                 g_app.playing_idx + 1 < g_app.results.count) {
@@ -2090,23 +2092,27 @@ int main(void)
             }
         }
 
-        /* Always drive local 127.0.0.1 loopback immediately from RAM cache.
-         * During active video playback, time-slice TLS 1.3 decryption into
-         * tiny per-tick budgets (~8 KB / ~1-2 ms) so mbedTLS never causes
-         * multi-frame freezes while keeping ~480 KB/s sustained refill. */
-        if (g_app.proxy)
+        /* Always drive local 127.0.0.1 loopback only when QT proxy is active.
+         * During active video playback on G3/G4, time-slice TLS 1.3 decryption and
+         * defer non-urgent background work so H.264 + audio get maximum CPU. */
+        if (g_app.proxy && local_proxy_busy(g_app.proxy))
             local_proxy_idle(g_app.proxy);
 
         unsigned long now = TickCount();
-        if (g_app.entropy)
+        if (g_app.entropy && (!vid_active || (now - last_ent_tick) >= 60UL)) {
+            last_ent_tick = now;
             au_mac_entropy_idle(g_app.entropy);
+        }
         if (g_app.net) {
             if ((playing && g_app.want_video && !prebuf && !dl && !yt_client_busy(g_app.yt) && !updater_busy()) ||
                 (rec_vid && !yt_client_busy(g_app.yt) && !updater_busy())) {
-                if (proxy_miss || rec_need_net)
+                if (proxy_miss || rec_need_net) {
                     au_net_pump_budget(g_app.net, 4, 4);
-                else
-                    au_net_pump_budget(g_app.net, 1, 2);
+                } else if (au_net_active(g_app.net) > 0 &&
+                           (vid_dec_has_altivec() || (now - last_bg_net_tick) >= 2UL)) {
+                    last_bg_net_tick = now;
+                    au_net_pump_budget(g_app.net, 1, 1);
+                }
             } else {
                 au_net_pump(g_app.net);
             }
@@ -2116,12 +2122,15 @@ int main(void)
 
         if (g_app.yt)
             yt_client_idle(g_app.yt);
-        if (g_app.thumbs)
+        if (g_app.thumbs && !vid_active)
             thumb_cache_idle(g_app.thumbs,
-                             g_app.prefs.grid_view && !vid_active && !yt_client_busy(g_app.yt) && !updater_busy());
-        updater_idle();
-        dbg_win_idle();
-        if (g_app.info_win && (now - g_app.last_info_tick) >= 60UL) {
+                             g_app.prefs.grid_view && !yt_client_busy(g_app.yt) && !updater_busy());
+        if (!vid_active || updater_busy())
+            updater_idle();
+        if (!rec_player_is_fullscreen(g_app.rec) && !qt_stream_is_fullscreen(g_app.qt))
+            dbg_win_idle();
+        if (g_app.info_win && !rec_player_is_fullscreen(g_app.rec) && !qt_stream_is_fullscreen(g_app.qt) &&
+            (now - g_app.last_info_tick) >= 60UL) {
             g_app.last_info_tick = now;
             info_win_invalidate();
         }

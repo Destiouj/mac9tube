@@ -1,7 +1,12 @@
-/* Fast integer BT.601 YUV420 -> Mac RGB555 (16-bit) & xRGB8888 (32-bit) blitter. */
+/* Fast integer BT.601 YUV420 -> Mac RGB555 (16-bit) & xRGB8888 (32-bit) blitter.
+ *
+ * Optimized for PowerPC G3/G4:
+ *   - Pre-shifted BT.601 tables (zero inner-loop shifts, zero clip offset adds).
+ *   - 32-bit word-packed stores (2 RGB555 pixels per store) on the 1:1 2x2 path. */
 #include "vid_blit.h"
 
 #include <stdbool.h>
+#include <stdint.h>
 
 static bool g_blit_ready = false;
 static int32_t g_y_tab[256];
@@ -10,7 +15,7 @@ static int32_t g_cr_g[256];
 static int32_t g_cb_g[256];
 static int32_t g_cb_b[256];
 
-/* Clamped byte table indexed by (val + 384) for [-384, +639] -> [0, 255] */
+/* Clamped lookup tables indexed by (y_pre + delta) covering [-384, +639] -> [0, 255] */
 static uint8_t g_clip8[1024];
 static uint16_t g_clip5_r[1024]; /* (c >> 3) << 10 */
 static uint16_t g_clip5_g[1024]; /* (c >> 3) << 5 */
@@ -18,16 +23,21 @@ static uint16_t g_clip5_b[1024]; /* (c >> 3) */
 
 enum { kClipOff = 384 };
 
+static int32_t div256_round(int32_t x)
+{
+    return (x >= 0) ? ((x + 128) >> 8) : -(((-x) + 128) >> 8);
+}
+
 void vid_blit_init(void)
 {
     if (g_blit_ready)
         return;
     for (int i = 0; i < 256; i++) {
-        g_y_tab[i] = (i - 16) * 298 + 128;
-        g_cr_r[i] = (i - 128) * 409;
-        g_cr_g[i] = (i - 128) * (-208);
-        g_cb_g[i] = (i - 128) * (-100);
-        g_cb_b[i] = (i - 128) * 516;
+        g_y_tab[i] = div256_round((i - 16) * 298) + kClipOff;
+        g_cr_r[i] = div256_round((i - 128) * 409);
+        g_cr_g[i] = div256_round((i - 128) * (-208));
+        g_cb_g[i] = div256_round((i - 128) * (-100));
+        g_cb_b[i] = div256_round((i - 128) * 516);
     }
     for (int i = 0; i < 1024; i++) {
         int v = i - kClipOff;
@@ -52,12 +62,22 @@ void vid_blit_rgb16(const VidFrame *f, uint16_t *dst, int dst_stride_bytes, int 
     if (!g_blit_ready)
         vid_blit_init();
 
+    const int32_t *ytab = g_y_tab;
+    const int32_t *crr = g_cr_r;
+    const int32_t *crg = g_cr_g;
+    const int32_t *cbg = g_cb_g;
+    const int32_t *cbb = g_cb_b;
+    const uint16_t *cr5 = g_clip5_r;
+    const uint16_t *cg5 = g_clip5_g;
+    const uint16_t *cb5 = g_clip5_b;
+
     int dst_step = dst_stride_bytes >> 1;
 
-    /* Fast 1:1 2x2 unrolled path (no scaling, shared chroma for 4 pixels) */
+    /* Fast 1:1 2x2 unrolled path: zero shifts, shared chroma, 32-bit word stores on aligned rows */
     if (dst_w == f->width && dst_h == f->height) {
         int w2 = dst_w & ~1;
         int h2 = dst_h & ~1;
+        bool word_ok = ((((uintptr_t)dst) & 3u) == 0 && (dst_stride_bytes & 3) == 0);
         for (int y = 0; y < h2; y += 2) {
             const uint8_t *y0 = f->y + y * f->y_stride;
             const uint8_t *y1 = y0 + f->y_stride;
@@ -66,36 +86,61 @@ void vid_blit_rgb16(const VidFrame *f, uint16_t *dst, int dst_stride_bytes, int 
             uint16_t *d0 = dst + y * dst_step;
             uint16_t *d1 = d0 + dst_step;
 
-            for (int x = 0; x < w2; x += 2) {
-                int cb = up[x >> 1];
-                int cr = vp[x >> 1];
-                int dr = g_cr_r[cr];
-                int dg = g_cb_g[cb] + g_cr_g[cr];
-                int db = g_cb_b[cb];
+            if (word_ok) {
+                uint32_t *dw0 = (uint32_t *)d0;
+                uint32_t *dw1 = (uint32_t *)d1;
+                int pairs = w2 >> 1;
+                for (int px = 0; px < pairs; px++) {
+                    int cb = up[px];
+                    int cr = vp[px];
+                    int dr = crr[cr];
+                    int dg = cbg[cb] + crg[cr];
+                    int db = cbb[cb];
 
-                int ya = g_y_tab[y0[x]];
-                d0[x] = (uint16_t)(g_clip5_r[((ya + dr) >> 8) + kClipOff] | g_clip5_g[((ya + dg) >> 8) + kClipOff] |
-                                   g_clip5_b[((ya + db) >> 8) + kClipOff]);
+                    int x = px << 1;
+                    int ya = ytab[y0[x]];
+                    int yb = ytab[y0[x + 1]];
+                    uint32_t p0 = (uint32_t)(cr5[ya + dr] | cg5[ya + dg] | cb5[ya + db]);
+                    uint32_t p1 = (uint32_t)(cr5[yb + dr] | cg5[yb + dg] | cb5[yb + db]);
+#if defined(__BIG_ENDIAN__) || defined(__powerpc__) || defined(__ppc__)
+                    dw0[px] = (p0 << 16) | p1;
+#else
+                    dw0[px] = p0 | (p1 << 16);
+#endif
 
-                int yb = g_y_tab[y0[x + 1]];
-                d0[x + 1] =
-                    (uint16_t)(g_clip5_r[((yb + dr) >> 8) + kClipOff] | g_clip5_g[((yb + dg) >> 8) + kClipOff] |
-                               g_clip5_b[((yb + db) >> 8) + kClipOff]);
+                    int yc = ytab[y1[x]];
+                    int yd = ytab[y1[x + 1]];
+                    uint32_t p2 = (uint32_t)(cr5[yc + dr] | cg5[yc + dg] | cb5[yc + db]);
+                    uint32_t p3 = (uint32_t)(cr5[yd + dr] | cg5[yd + dg] | cb5[yd + db]);
+#if defined(__BIG_ENDIAN__) || defined(__powerpc__) || defined(__ppc__)
+                    dw1[px] = (p2 << 16) | p3;
+#else
+                    dw1[px] = p2 | (p3 << 16);
+#endif
+                }
+            } else {
+                for (int x = 0; x < w2; x += 2) {
+                    int cb = up[x >> 1];
+                    int cr = vp[x >> 1];
+                    int dr = crr[cr];
+                    int dg = cbg[cb] + crg[cr];
+                    int db = cbb[cb];
 
-                int yc = g_y_tab[y1[x]];
-                d1[x] = (uint16_t)(g_clip5_r[((yc + dr) >> 8) + kClipOff] | g_clip5_g[((yc + dg) >> 8) + kClipOff] |
-                                   g_clip5_b[((yc + db) >> 8) + kClipOff]);
-
-                int yd = g_y_tab[y1[x + 1]];
-                d1[x + 1] =
-                    (uint16_t)(g_clip5_r[((yd + dr) >> 8) + kClipOff] | g_clip5_g[((yd + dg) >> 8) + kClipOff] |
-                               g_clip5_b[((yd + db) >> 8) + kClipOff]);
+                    int ya = ytab[y0[x]];
+                    d0[x] = (uint16_t)(cr5[ya + dr] | cg5[ya + dg] | cb5[ya + db]);
+                    int yb = ytab[y0[x + 1]];
+                    d0[x + 1] = (uint16_t)(cr5[yb + dr] | cg5[yb + dg] | cb5[yb + db]);
+                    int yc = ytab[y1[x]];
+                    d1[x] = (uint16_t)(cr5[yc + dr] | cg5[yc + dg] | cb5[yc + db]);
+                    int yd = ytab[y1[x + 1]];
+                    d1[x + 1] = (uint16_t)(cr5[yd + dr] | cg5[yd + dg] | cb5[yd + db]);
+                }
             }
         }
         return;
     }
 
-    /* Fast nearest-neighbor scaled path */
+    /* Fast nearest-neighbor scaled path (used only when downscaling into small preview box) */
     uint32_t x_step = ((uint32_t)f->width << 16) / (uint32_t)dst_w;
     uint32_t y_step = ((uint32_t)f->height << 16) / (uint32_t)dst_h;
     uint32_t sy_fp = 0;
@@ -114,10 +159,8 @@ void vid_blit_rgb16(const VidFrame *f, uint16_t *dst, int dst_stride_bytes, int 
                 sx = f->width - 1;
             int cb = up[sx >> 1];
             int cr = vp[sx >> 1];
-            int yv = g_y_tab[yp[sx]];
-            dp[x] = (uint16_t)(g_clip5_r[((yv + g_cr_r[cr]) >> 8) + kClipOff] |
-                               g_clip5_g[((yv + g_cb_g[cb] + g_cr_g[cr]) >> 8) + kClipOff] |
-                               g_clip5_b[((yv + g_cb_b[cb]) >> 8) + kClipOff]);
+            int yv = ytab[yp[sx]];
+            dp[x] = (uint16_t)(cr5[yv + crr[cr]] | cg5[yv + cbg[cb] + crg[cr]] | cb5[yv + cbb[cb]]);
             sx_fp += x_step;
         }
         sy_fp += y_step;
@@ -131,6 +174,13 @@ void vid_blit_rgb32(const VidFrame *f, uint32_t *dst, int dst_stride_bytes, int 
         return;
     if (!g_blit_ready)
         vid_blit_init();
+
+    const int32_t *ytab = g_y_tab;
+    const int32_t *crr = g_cr_r;
+    const int32_t *crg = g_cr_g;
+    const int32_t *cbg = g_cb_g;
+    const int32_t *cbb = g_cb_b;
+    const uint8_t *c8 = g_clip8;
 
     int dst_step = dst_stride_bytes >> 2;
 
@@ -148,29 +198,21 @@ void vid_blit_rgb32(const VidFrame *f, uint32_t *dst, int dst_stride_bytes, int 
             for (int x = 0; x < w2; x += 2) {
                 int cb = up[x >> 1];
                 int cr = vp[x >> 1];
-                int dr = g_cr_r[cr];
-                int dg = g_cb_g[cb] + g_cr_g[cr];
-                int db = g_cb_b[cb];
+                int dr = crr[cr];
+                int dg = cbg[cb] + crg[cr];
+                int db = cbb[cb];
 
-                int ya = g_y_tab[y0[x]];
-                d0[x] = ((uint32_t)g_clip8[((ya + dr) >> 8) + kClipOff] << 16) |
-                        ((uint32_t)g_clip8[((ya + dg) >> 8) + kClipOff] << 8) |
-                        (uint32_t)g_clip8[((ya + db) >> 8) + kClipOff];
+                int ya = ytab[y0[x]];
+                d0[x] = ((uint32_t)c8[ya + dr] << 16) | ((uint32_t)c8[ya + dg] << 8) | (uint32_t)c8[ya + db];
 
-                int yb = g_y_tab[y0[x + 1]];
-                d0[x + 1] = ((uint32_t)g_clip8[((yb + dr) >> 8) + kClipOff] << 16) |
-                            ((uint32_t)g_clip8[((yb + dg) >> 8) + kClipOff] << 8) |
-                            (uint32_t)g_clip8[((yb + db) >> 8) + kClipOff];
+                int yb = ytab[y0[x + 1]];
+                d0[x + 1] = ((uint32_t)c8[yb + dr] << 16) | ((uint32_t)c8[yb + dg] << 8) | (uint32_t)c8[yb + db];
 
-                int yc = g_y_tab[y1[x]];
-                d1[x] = ((uint32_t)g_clip8[((yc + dr) >> 8) + kClipOff] << 16) |
-                        ((uint32_t)g_clip8[((yc + dg) >> 8) + kClipOff] << 8) |
-                        (uint32_t)g_clip8[((yc + db) >> 8) + kClipOff];
+                int yc = ytab[y1[x]];
+                d1[x] = ((uint32_t)c8[yc + dr] << 16) | ((uint32_t)c8[yc + dg] << 8) | (uint32_t)c8[yc + db];
 
-                int yd = g_y_tab[y1[x + 1]];
-                d1[x + 1] = ((uint32_t)g_clip8[((yd + dr) >> 8) + kClipOff] << 16) |
-                            ((uint32_t)g_clip8[((yd + dg) >> 8) + kClipOff] << 8) |
-                            (uint32_t)g_clip8[((yd + db) >> 8) + kClipOff];
+                int yd = ytab[y1[x + 1]];
+                d1[x + 1] = ((uint32_t)c8[yd + dr] << 16) | ((uint32_t)c8[yd + dg] << 8) | (uint32_t)c8[yd + db];
             }
         }
         return;
@@ -194,10 +236,9 @@ void vid_blit_rgb32(const VidFrame *f, uint32_t *dst, int dst_stride_bytes, int 
                 sx = f->width - 1;
             int cb = up[sx >> 1];
             int cr = vp[sx >> 1];
-            int yv = g_y_tab[yp[sx]];
-            dp[x] = ((uint32_t)g_clip8[((yv + g_cr_r[cr]) >> 8) + kClipOff] << 16) |
-                    ((uint32_t)g_clip8[((yv + g_cb_g[cb] + g_cr_g[cr]) >> 8) + kClipOff] << 8) |
-                    (uint32_t)g_clip8[((yv + g_cb_b[cb]) >> 8) + kClipOff];
+            int yv = ytab[yp[sx]];
+            dp[x] = ((uint32_t)c8[yv + crr[cr]] << 16) | ((uint32_t)c8[yv + cbg[cb] + crg[cr]] << 8) |
+                    (uint32_t)c8[yv + cbb[cb]];
             sx_fp += x_step;
         }
         sy_fp += y_step;

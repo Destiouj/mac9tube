@@ -46,6 +46,9 @@ struct RecPlayer {
     bool paused;
     bool finished;
     bool finished_reported;
+    bool fs_mbar_hidden;
+    bool fs_cursor_hidden;
+    bool g3_skip_b;
     int32_t seek_aud_target_ms;
     bool seek_wait_video;
     unsigned long seek_wait_tick;
@@ -124,6 +127,69 @@ static void to_pstr(const char *s, Str255 out)
     out[0] = (unsigned char)n;
     if (n > 0)
         memcpy(out + 1, s, n);
+}
+
+typedef pascal void (*RecMacVoidProc)(void);
+
+static struct {
+    bool tried;
+    RecMacVoidProc HideMenuBar;
+    RecMacVoidProc ShowMenuBar;
+} g_mbar;
+
+static void mbar_bind(void)
+{
+    if (g_mbar.tried)
+        return;
+    g_mbar.tried = true;
+    static const unsigned char *const kLibs[3] = {
+        (const unsigned char *)"\pMenusLib",
+        (const unsigned char *)"\pInterfaceLib",
+        (const unsigned char *)"\pAppearanceLib"
+    };
+    for (int i = 0; i < 3; i++) {
+        ConnectionID conn;
+        Ptr main_addr = NULL;
+        Str255 err;
+        if (GetSharedLibrary((ConstStr63Param)kLibs[i], kPowerPCArch, kReferenceCFrag, &conn, &main_addr, err) != noErr)
+            continue;
+        SymClass cls;
+        Ptr p_hide = NULL, p_show = NULL;
+        if (FindSymbol(conn, (ConstStr255Param) "\pHideMenuBar", &p_hide, &cls) == noErr &&
+            FindSymbol(conn, (ConstStr255Param) "\pShowMenuBar", &p_show, &cls) == noErr && p_hide && p_show) {
+            g_mbar.HideMenuBar = (RecMacVoidProc)p_hide;
+            g_mbar.ShowMenuBar = (RecMacVoidProc)p_show;
+            return;
+        }
+    }
+}
+
+static void fs_hide_chrome(RecPlayer *p)
+{
+    mbar_bind();
+    if (!p->fs_mbar_hidden && g_mbar.HideMenuBar) {
+        g_mbar.HideMenuBar();
+        p->fs_mbar_hidden = true;
+    }
+    if (!p->fs_cursor_hidden) {
+        HideCursor();
+        p->fs_cursor_hidden = true;
+    }
+}
+
+static void fs_restore_chrome(RecPlayer *p)
+{
+    if (p->fs_cursor_hidden) {
+        ShowCursor();
+        InitCursor();
+        p->fs_cursor_hidden = false;
+    }
+    if (p->fs_mbar_hidden) {
+        if (g_mbar.ShowMenuBar)
+            g_mbar.ShowMenuBar();
+        DrawMenuBar();
+        p->fs_mbar_hidden = false;
+    }
 }
 
 static WindowPtr active_win(const RecPlayer *p) { return p->fs_win ? p->fs_win : p->win; }
@@ -236,8 +302,10 @@ static void compute_layout(RecPlayer *p)
         avail_h = 24;
 
     long fw, fh;
-    /* Prefer exact 1:1 native pixel blitting whenever the video fits! */
-    if (vw <= avail_w && vh <= avail_h) {
+    /* In fullscreen, fill the entire screen (aspect-ratio preserved) while keeping the
+     * offscreen GWorld at native video resolution so QuickDraw / ATI hardware scales it.
+     * In windowed mode, prefer 1:1 native when it fits. */
+    if (!p->fs_win && vw <= avail_w && vh <= avail_h) {
         fw = vw;
         fh = vh;
     } else {
@@ -579,8 +647,12 @@ static bool start_decoders(RecPlayer *p)
             }
             /* If H.264 fails (e.g. Main/High without AVCDecLib), keep playing audio cleanly */
             snprintf(p->status_msg, sizeof p->status_msg, "Install AVCDecLib for High/Main H.264 (playing audio)");
+        } else if (!vid_dec_has_altivec()) {
+            /* G3 optimization: skip H.264 in-loop deblocking from frame 0 (~35-40% less decode CPU!) */
+            vid_dec_set_skip(p->vdec, 2, 0);
         }
     }
+    p->g3_skip_b = false;
 
     p->state = PS_PLAYING;
     p->paused = false;
@@ -971,75 +1043,117 @@ static void step_playing(RecPlayer *p)
         }
     }
 
-    /* 2. Feed Video synced to master audio clock (at most 1 frame per tick) */
+    /* 2. Feed Video synced to master audio clock */
     uint32_t now_ms = rec_player_position_ms(p);
     if (p->vdec && p->v_sb && !p->v_eof) {
-        if (ensure_dash_moof(p->v_sb, &p->v_demux, true, &p->v_seg, &p->v_idx, &p->v_moof_ready, &p->v_eof)) {
+        bool is_g3 = !vid_dec_has_altivec();
+        unsigned long vid_start_tick = TickCount();
+        for (int vstep = 0; vstep < 3; vstep++) {
+            if (!ensure_dash_moof(p->v_sb, &p->v_demux, true, &p->v_seg, &p->v_idx, &p->v_moof_ready, &p->v_eof))
+                break;
             if (p->v_idx >= p->v_demux.video.sample_count) {
                 if (!p->v_demux.fragmented)
                     p->v_eof = true;
-            } else {
-                const Mp4Sample *s = &p->v_demux.video.samples[p->v_idx];
-                if (p->seek_wait_video || s->pts_ms <= now_ms + 12u) {
-                    /* Adaptive G3/slow-CPU frame-sync rescue */
-                    int32_t late = (int32_t)now_ms - (int32_t)s->pts_ms;
-                    if (late > 300) {
-                        vid_dec_set_skip(p->vdec, 2, 1);
-                        /* Fast-forward to a newer keyframe if one already passed */
-                        uint32_t best_kf = p->v_idx;
-                        for (uint32_t k = p->v_idx + 1; k < p->v_demux.video.sample_count; k++) {
-                            if (p->v_demux.video.samples[k].pts_ms > now_ms)
-                                break;
-                            if (p->v_demux.video.samples[k].is_key)
-                                best_kf = k;
-                        }
-                        if (best_kf > p->v_idx) {
-                            p->v_idx = best_kf;
-                            s = &p->v_demux.video.samples[p->v_idx];
-                            vid_dec_reset(p->vdec);
-                        }
-                    } else if (late > 120) {
-                        vid_dec_set_skip(p->vdec, 1, 0);
-                    } else if (late < 40) {
-                        vid_dec_set_skip(p->vdec, 0, 0);
-                    }
+                break;
+            }
+            const Mp4Sample *s = &p->v_demux.video.samples[p->v_idx];
+            if (!p->seek_wait_video && s->pts_ms > now_ms + 12u)
+                break;
 
-                    const uint8_t *ptr = NULL;
-                    if (stream_buf_peek(p->v_sb, s->offset, s->size, &ptr)) {
-                        VidFrame frame;
-                        int rc = vid_dec_decode(p->vdec, ptr, s->size, &frame);
-                        p->v_idx++;
-                        unsigned long now_tick = TickCount();
-                        bool force_paint = (now_tick - p->last_paint_tick) >= 15UL;
-                        if (rc == 1 && (late < 200 || force_paint || !p->have_frame)) {
-                            int gw_w = p->vid_dst_rect.right - p->vid_dst_rect.left;
-                            int gw_h = p->vid_dst_rect.bottom - p->vid_dst_rect.top;
-                            if (ensure_gworld(p, gw_w, gw_h)) {
-                                PixMapHandle pm = GetGWorldPixMap(p->gw);
-                                Ptr base = pm ? GetPixBaseAddr(pm) : NULL;
-                                int stride = pm ? ((**pm).rowBytes & 0x3FFF) : 0;
-                                if (base && stride > 0) {
-                                    if (p->gw_depth == 16)
-                                        vid_blit_rgb16(&frame, (uint16_t *)base, stride, gw_w, gw_h);
-                                    else
-                                        vid_blit_rgb32(&frame, (uint32_t *)base, stride, gw_w, gw_h);
-                                    p->have_frame = true;
-                                    p->last_paint_tick = now_tick;
-                                    if (p->seek_wait_video) {
-                                        p->seek_wait_video = false;
-                                        p->vclock_start_tick = now_tick;
-                                        if (p->seek_aud_target_ms >= 0)
-                                            p->seek_aud_target_ms = (int32_t)s->pts_ms;
-                                    }
-                                    blit_gworld_to_window(p);
-                                }
-                            }
-                        }
-                    } else if (stream_buf_eof(p->v_sb, s->offset)) {
-                        p->v_eof = true;
+            /* Adaptive G3/slow-CPU frame-sync rescue */
+            int32_t late = (int32_t)now_ms - (int32_t)s->pts_ms;
+            if (is_g3) {
+                /* G3: keep deblocking off (skip_loop=2); hysteresis B-frame drop so decode never yo-yos */
+                if (late > 80)
+                    p->g3_skip_b = true;
+                else if (late < 15)
+                    p->g3_skip_b = false;
+                vid_dec_set_skip(p->vdec, 2, p->g3_skip_b ? 1 : 0);
+            } else {
+                if (late > 300)
+                    vid_dec_set_skip(p->vdec, 2, 1);
+                else if (late > 120)
+                    vid_dec_set_skip(p->vdec, 1, 0);
+                else if (late < 40)
+                    vid_dec_set_skip(p->vdec, 0, 0);
+            }
+
+            if (late > 300) {
+                /* On fragmented DASH, jump straight to a newer sidx segment if one already started */
+                if (p->v_demux.fragmented && p->v_demux.sidx_count > 1) {
+                    int target_seg = mp4_demux_find_sidx_at_ms(&p->v_demux, now_ms);
+                    if (target_seg > p->v_seg) {
+                        p->v_seg = target_seg;
+                        p->v_idx = 0;
+                        p->v_moof_ready = false;
+                        vid_dec_reset(p->vdec);
+                        stream_buf_seek(p->v_sb, p->v_demux.sidx_segs[target_seg].offset);
+                        break;
                     }
                 }
+                /* Fast-forward to a newer keyframe inside current moof/moov if one already passed */
+                uint32_t best_kf = p->v_idx;
+                for (uint32_t k = p->v_idx + 1; k < p->v_demux.video.sample_count; k++) {
+                    if (p->v_demux.video.samples[k].pts_ms > now_ms)
+                        break;
+                    if (p->v_demux.video.samples[k].is_key)
+                        best_kf = k;
+                }
+                if (best_kf > p->v_idx) {
+                    p->v_idx = best_kf;
+                    s = &p->v_demux.video.samples[p->v_idx];
+                    vid_dec_reset(p->vdec);
+                }
             }
+
+            const uint8_t *ptr = NULL;
+            if (!stream_buf_peek(p->v_sb, s->offset, s->size, &ptr)) {
+                if (stream_buf_eof(p->v_sb, s->offset))
+                    p->v_eof = true;
+                break;
+            }
+            VidFrame frame;
+            int rc = vid_dec_decode(p->vdec, ptr, s->size, &frame);
+            p->v_idx++;
+            unsigned long now_tick = TickCount();
+            bool force_paint = (now_tick - p->last_paint_tick) >= 15UL;
+            if (rc == 1 && (late < 200 || force_paint || !p->have_frame)) {
+                int dst_w = p->vid_dst_rect.right - p->vid_dst_rect.left;
+                int dst_h = p->vid_dst_rect.bottom - p->vid_dst_rect.top;
+                /* Never CPU-upscale: keep GWorld <= native decoded frame size so 1:1 2x2 word-packed
+                 * blitter runs at full speed and QuickDraw/ATI hardware CopyBits scales to fullscreen! */
+                int gw_w = (frame.width < dst_w) ? frame.width : dst_w;
+                int gw_h = (frame.height < dst_h) ? frame.height : dst_h;
+                gw_w &= ~1;
+                gw_h &= ~1;
+                if (gw_w < 16)
+                    gw_w = frame.width;
+                if (gw_h < 16)
+                    gw_h = frame.height;
+                if (ensure_gworld(p, gw_w, gw_h)) {
+                    PixMapHandle pm = GetGWorldPixMap(p->gw);
+                    Ptr base = pm ? GetPixBaseAddr(pm) : NULL;
+                    int stride = pm ? ((**pm).rowBytes & 0x3FFF) : 0;
+                    if (base && stride > 0) {
+                        if (p->gw_depth == 16)
+                            vid_blit_rgb16(&frame, (uint16_t *)base, stride, gw_w, gw_h);
+                        else
+                            vid_blit_rgb32(&frame, (uint32_t *)base, stride, gw_w, gw_h);
+                        p->have_frame = true;
+                        p->last_paint_tick = now_tick;
+                        if (p->seek_wait_video) {
+                            p->seek_wait_video = false;
+                            p->vclock_start_tick = now_tick;
+                            if (p->seek_aud_target_ms >= 0)
+                                p->seek_aud_target_ms = (int32_t)s->pts_ms;
+                        }
+                        blit_gworld_to_window(p);
+                    }
+                }
+                break; /* Painted a frame; yield back to audio & event loop */
+            }
+            if (rc == 1 || now_tick != vid_start_tick)
+                break;
         }
     }
 
@@ -1067,10 +1181,11 @@ static void step_playing(RecPlayer *p)
             stream_buf_consume_to(p->a_sb, p->a_demux.audio.samples[p->a_idx].offset);
     }
 
-    /* 4. Update scrub bar every 15 ticks (skipped in fullscreen for max perf!) */
+    /* 4. Update scrub bar every 30 ticks on G3 / 15 ticks on G4 (skipped in fullscreen!) */
     if (!p->fs_win) {
         unsigned long nt = TickCount();
-        if ((nt - p->last_bar_tick) >= 15UL) {
+        unsigned long bar_interval = vid_dec_has_altivec() ? 15UL : 30UL;
+        if ((nt - p->last_bar_tick) >= bar_interval) {
             p->last_bar_tick = nt;
             draw_ctrl_bar(p);
         }
@@ -1108,6 +1223,7 @@ static void close_fs_win(RecPlayer *p)
         DisposeWindow(p->fs_win);
         p->fs_win = NULL;
     }
+    fs_restore_chrome(p);
 }
 
 void rec_player_stop(RecPlayer *p)
@@ -1343,7 +1459,8 @@ void rec_player_seek_ms(RecPlayer *p, uint32_t target_ms)
 
     if (p->vdec) {
         vid_dec_reset(p->vdec);
-        vid_dec_set_skip(p->vdec, 0, 0);
+        p->g3_skip_b = false;
+        vid_dec_set_skip(p->vdec, vid_dec_has_altivec() ? 0 : 2, 0);
     }
     if (p->adec)
         aud_dec_reset(p->adec);
@@ -1379,23 +1496,25 @@ void rec_player_set_fullscreen(RecPlayer *p, bool on)
         return;
 
     if (on) {
-        Rect sr = qd.screenBits.bounds;
-        Rect fr = {(short)(sr.top + 20), sr.left, sr.bottom, sr.right};
-        WindowPtr fw = NewCWindow(NULL, &fr, (ConstStr255Param) "\pRecordilla Fullscreen", true, kPlainDBoxProc,
+        fs_hide_chrome(p);
+        Rect fr = qd.screenBits.bounds;
+        WindowPtr fw = NewCWindow(NULL, &fr, (ConstStr255Param) "\p", true, kPlainDBoxProc,
                                   (WindowPtr)-1, false, 0);
-        if (!fw)
+        if (!fw) {
+            fs_restore_chrome(p);
             return;
+        }
         p->fs_win = fw;
         SelectWindow(fw);
-        free_gworld(p);
         compute_layout(p);
         Rect fb;
         GetWindowPortBounds(fw, &fb);
         draw_canvas(p, fw, &fb);
     } else {
         close_fs_win(p);
-        free_gworld(p);
         compute_layout(p);
+        if (p->win)
+            SelectWindow(p->win);
         draw_canvas(p, p->win, &p->rect);
     }
 }
