@@ -45,6 +45,8 @@ uint16_t rec_player_volume(const RecPlayer *p);
 
 void rec_player_set_fullscreen(RecPlayer *p, bool on);
 bool rec_player_is_fullscreen(const RecPlayer *p);
+void rec_player_set_vsync(RecPlayer *p, bool on);
+bool rec_player_get_vsync(const RecPlayer *p);
 void rec_player_set_rect(RecPlayer *p, const Rect *player_rect);
 
 void rec_player_idle(RecPlayer *p);

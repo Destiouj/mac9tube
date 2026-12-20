@@ -84,6 +84,7 @@ enum {
     kOptRecordilla = 13,
     kOptLowBwAudio = 14,
     kOptGridView = 16,
+    kOptVSync = 17,
 
     kDbgShowLog = 1,
     kDbgVerbose = 2,
@@ -283,6 +284,7 @@ static void sync_menus(void)
         CheckItem(om, kOptRecordilla, g_app.prefs.use_recordilla);
         CheckItem(om, kOptLowBwAudio, g_app.prefs.low_bw_audio);
         CheckItem(om, kOptGridView, g_app.prefs.grid_view);
+        CheckItem(om, kOptVSync, g_app.prefs.vsync);
     }
 
     MenuHandle dm = GetMenuHandle(kMenuDebug);
@@ -1614,6 +1616,10 @@ static void handle_menu(long choice)
             inval_window_rect(&g_app.list_rect);
             break;
         }
+        case kOptVSync:
+            g_app.prefs.vsync = !g_app.prefs.vsync;
+            rec_player_set_vsync(g_app.rec, g_app.prefs.vsync);
+            break;
         default:
             changed = false;
             break;
@@ -1623,6 +1629,8 @@ static void handle_menu(long choice)
             on_prefs_changed();
             if (item == kOptGridView)
                 set_banner(g_app.prefs.grid_view ? "Grid View (Previews)." : "List View.");
+            else if (item == kOptVSync)
+                set_banner(g_app.prefs.vsync ? "VSync enabled (tear-free)." : "VSync disabled.");
         }
     } else if (menu == kMenuDebug) {
         switch (item) {
@@ -1999,6 +2007,7 @@ int main(void)
     g_app.qt = qt_stream_new(g_app.win, g_app.net, g_app.proxy);
     g_app.rec = rec_player_new(g_app.win, g_app.net);
     rec_player_set_rect(g_app.rec, &g_app.player_rect);
+    rec_player_set_vsync(g_app.rec, g_app.prefs.vsync);
     g_app.want_video = g_app.prefs.default_video;
     updater_init(g_app.net, &g_app.running, g_app.prefs.check_updates, set_banner);
     if (!g_app.prefs.use_recordilla && !qt_stream_available())

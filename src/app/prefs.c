@@ -61,6 +61,7 @@ void prefs_defaults(Mac9Prefs *p)
     p->use_recordilla = true;   /* use embedded Recordilla player engine */
     p->low_bw_audio = false;    /* 128k AAC-LC (itag 140) by default; true = 48k HE-AAC (itag 139) */
     p->grid_view = true;        /* YouTube-style 16:9 thumbnail preview grid by default */
+    p->vsync = true;            /* VBL-synced video blit to eliminate CRT screen tearing */
     p->check_updates = true;
     p->ext_tab = false;
 }
@@ -115,6 +116,8 @@ void prefs_load(Mac9Prefs *p)
             p->low_bw_audio = atoi(line + 13) != 0;
         } else if (strncmp(line, "grid_view=", 10) == 0) {
             p->grid_view = atoi(line + 10) != 0;
+        } else if (strncmp(line, "vsync=", 6) == 0) {
+            p->vsync = atoi(line + 6) != 0;
         } else if (strncmp(line, "check_updates=", 14) == 0) {
             p->check_updates = atoi(line + 14) != 0;
         } else if (strncmp(line, "ext_tab=", 8) == 0) {
@@ -139,13 +142,13 @@ void prefs_save(const Mac9Prefs *p)
     short ref = 0;
     if (FSpOpenDF(&spec, fsRdWrPerm, &ref) != noErr)
         return;
-    char buf[360];
+    char buf[384];
     int n = snprintf(buf, sizeof buf,
                      "default_video=%d\rvideo_res=%d\rplay_fullscreen=%d\rauto_next=%d\rbuffer_full_ram=%d\r"
-                     "use_recordilla=%d\rlow_bw_audio=%d\rgrid_view=%d\rcheck_updates=%d\rext_tab=%d\r",
+                     "use_recordilla=%d\rlow_bw_audio=%d\rgrid_view=%d\rvsync=%d\rcheck_updates=%d\rext_tab=%d\r",
                      p->default_video ? 1 : 0, p->video_res, p->play_fullscreen ? 1 : 0, p->auto_next ? 1 : 0,
                      p->buffer_full_ram ? 1 : 0, p->use_recordilla ? 1 : 0, p->low_bw_audio ? 1 : 0,
-                     p->grid_view ? 1 : 0, p->check_updates ? 1 : 0, p->ext_tab ? 1 : 0);
+                     p->grid_view ? 1 : 0, p->vsync ? 1 : 0, p->check_updates ? 1 : 0, p->ext_tab ? 1 : 0);
     if (n > 0) {
         long cnt = (long)n;
         SetFPos(ref, fsFromStart, 0);

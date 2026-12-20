@@ -11,8 +11,244 @@
 #include "media/vid_dec.h"
 #include "media/webm_demux.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+
+extern pascal OSErr HoldMemory(void *address, unsigned long count);
+extern pascal OSErr UnholdMemory(void *address, unsigned long count);
+
+typedef struct __attribute__((packed)) RecVBLTask {
+    void *qLink;
+    int16_t qType;
+    void *vblAddr;
+    int16_t vblCount;
+    int16_t vblPhase;
+} RecVBLTask;
+
+typedef struct __attribute__((packed)) RecAuxDCE {
+    Ptr dCtlDriver;
+    int16_t dCtlFlags;
+    uint8_t dCtlQHdr[10];
+    int32_t dCtlPosition;
+    Handle dCtlStorage;
+    int16_t dCtlRefNum;
+    int32_t dCtlCurTicks;
+    WindowPtr dCtlWindow;
+    int16_t dCtlDelay;
+    int16_t dCtlEMask;
+    int16_t dCtlMenu;
+    int8_t dCtlSlot;
+    int8_t dCtlSlotId;
+    int32_t dCtlDevBase;
+} RecAuxDCE;
+
+_Static_assert(sizeof(RecVBLTask) == 14, "RecVBLTask must be 14 bytes");
+_Static_assert(offsetof(RecVBLTask, vblAddr) == 6, "RecVBLTask.vblAddr must be at offset 6");
+_Static_assert(offsetof(RecVBLTask, vblCount) == 10, "RecVBLTask.vblCount must be at offset 10");
+_Static_assert(offsetof(RecAuxDCE, dCtlSlot) == 40, "RecAuxDCE.dCtlSlot must be at offset 40");
+
+typedef struct RecVblState {
+    RecVBLTask task;
+    uint16_t pad;
+    volatile uint32_t vbl_ticks;
+    void *vbl_upp;
+    int slot;
+    bool installed_slot;
+    bool installed_sys;
+    bool st_held;
+    bool glob_held;
+    bool code_held;
+    bool upp_held;
+} RecVblState;
+
+static RecVblState *volatile g_vbl_state = NULL;
+
+static void vbl_barrier(void)
+{
+#if defined(__powerpc__) || defined(__ppc__)
+    __asm__ __volatile__("sync" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
+static pascal void vbl_callback_proc(void)
+{
+    RecVblState *st = g_vbl_state;
+    if (!st)
+        return;
+    st->vbl_ticks++;
+    st->task.vblCount = 1;
+    vbl_barrier();
+}
+
+typedef pascal OSErr (*VblSlotFn)(void *vblTaskPtr, short theSlot);
+typedef pascal OSErr (*VblSysFn)(void *vblTaskPtr);
+typedef pascal Handle (*GetDCtlEntryFn)(short refNum);
+typedef pascal void *(*VblNewRDFn)(void *theProc, uint32_t theProcInfo, int8_t theISA);
+typedef pascal void (*VblDispRDFn)(void *theProcPtr);
+
+static struct {
+    bool tried;
+    bool ok;
+    VblSlotFn SlotVInstall;
+    VblSlotFn SlotVRemove;
+    VblSysFn VInstall;
+    VblSysFn VRemove;
+    GetDCtlEntryFn GetDCtlEntry;
+    VblNewRDFn NewRoutineDescriptor;
+    VblDispRDFn DisposeRoutineDescriptor;
+} g_vbl_api;
+
+static bool vbl_bind(void)
+{
+    if (g_vbl_api.tried)
+        return g_vbl_api.ok;
+    g_vbl_api.tried = true;
+
+    ConnectionID conn;
+    Ptr main_addr = NULL;
+    Str255 err;
+    if (GetSharedLibrary((ConstStr63Param) "\pInterfaceLib", kPowerPCArch, kReferenceCFrag, &conn, &main_addr, err) !=
+        noErr)
+        return false;
+
+    SymClass cls;
+    Ptr sym = NULL;
+    if (FindSymbol(conn, (ConstStr255Param) "\pSlotVInstall", &sym, &cls) == noErr)
+        g_vbl_api.SlotVInstall = (VblSlotFn)sym;
+    if (FindSymbol(conn, (ConstStr255Param) "\pSlotVRemove", &sym, &cls) == noErr)
+        g_vbl_api.SlotVRemove = (VblSlotFn)sym;
+    if (FindSymbol(conn, (ConstStr255Param) "\pVInstall", &sym, &cls) == noErr)
+        g_vbl_api.VInstall = (VblSysFn)sym;
+    if (FindSymbol(conn, (ConstStr255Param) "\pVRemove", &sym, &cls) == noErr)
+        g_vbl_api.VRemove = (VblSysFn)sym;
+    if (FindSymbol(conn, (ConstStr255Param) "\pGetDCtlEntry", &sym, &cls) == noErr)
+        g_vbl_api.GetDCtlEntry = (GetDCtlEntryFn)sym;
+    if (FindSymbol(conn, (ConstStr255Param) "\pNewRoutineDescriptor", &sym, &cls) == noErr)
+        g_vbl_api.NewRoutineDescriptor = (VblNewRDFn)sym;
+    if (FindSymbol(conn, (ConstStr255Param) "\pDisposeRoutineDescriptor", &sym, &cls) == noErr)
+        g_vbl_api.DisposeRoutineDescriptor = (VblDispRDFn)sym;
+
+    g_vbl_api.ok = g_vbl_api.NewRoutineDescriptor && g_vbl_api.DisposeRoutineDescriptor &&
+                   ((g_vbl_api.SlotVInstall && g_vbl_api.SlotVRemove) || (g_vbl_api.VInstall && g_vbl_api.VRemove));
+    return g_vbl_api.ok;
+}
+
+static RecVblState *vbl_start(void)
+{
+    if (!vbl_bind())
+        return NULL;
+
+    RecVblState *st = au_calloc(sizeof *st);
+    if (HoldMemory(st, sizeof *st) == noErr)
+        st->st_held = true;
+    if (HoldMemory((void *)&g_vbl_state, sizeof g_vbl_state) == noErr)
+        st->glob_held = true;
+    void *tvect = (void *)vbl_callback_proc;
+    void *code_ptr = *(void *const *)tvect;
+    if (HoldMemory(tvect, 16u) == noErr && code_ptr && HoldMemory(code_ptr, 1024u) == noErr)
+        st->code_held = true;
+
+    /* kRegisterBased (0x02), 0 params, void return, kPowerPCISA (1) */
+    st->vbl_upp = g_vbl_api.NewRoutineDescriptor((void *)vbl_callback_proc, 0x00000002UL, 1);
+    if (!st->vbl_upp) {
+        if (st->code_held) {
+            if (code_ptr)
+                UnholdMemory(code_ptr, 1024u);
+            UnholdMemory(tvect, 16u);
+        }
+        if (st->glob_held)
+            UnholdMemory((void *)&g_vbl_state, sizeof g_vbl_state);
+        if (st->st_held)
+            UnholdMemory(st, sizeof *st);
+        au_free(st);
+        return NULL;
+    }
+    if (HoldMemory(st->vbl_upp, 32u) == noErr)
+        st->upp_held = true;
+
+    st->task.qLink = NULL;
+    st->task.qType = 1; /* vType */
+    st->task.vblAddr = st->vbl_upp;
+    st->task.vblCount = 1;
+    st->task.vblPhase = 0;
+
+    g_vbl_state = st;
+    vbl_barrier();
+
+    int slot = 0;
+    if (g_vbl_api.SlotVInstall && g_vbl_api.SlotVRemove && g_vbl_api.GetDCtlEntry) {
+        GDHandle gd = GetMainDevice();
+        if (gd && *gd && (**gd).gdRefNum != 0) {
+            Handle dce_h = g_vbl_api.GetDCtlEntry((**gd).gdRefNum);
+            if (dce_h && *dce_h) {
+                RecAuxDCE *dce = (RecAuxDCE *)(*dce_h);
+                slot = (int)(uint8_t)dce->dCtlSlot;
+            }
+        }
+        if (slot > 0 && g_vbl_api.SlotVInstall(&st->task, (short)slot) == noErr) {
+            st->slot = slot;
+            st->installed_slot = true;
+            dbg_log("VBL", "Installed display VSync on slot %d", slot);
+            return st;
+        }
+    }
+
+    if (g_vbl_api.VInstall && g_vbl_api.VRemove && g_vbl_api.VInstall(&st->task) == noErr) {
+        st->installed_sys = true;
+        dbg_log("VBL", "Installed system VBL VSync (fallback)");
+        return st;
+    }
+
+    g_vbl_state = NULL;
+    vbl_barrier();
+    if (st->upp_held)
+        UnholdMemory(st->vbl_upp, 32u);
+    g_vbl_api.DisposeRoutineDescriptor(st->vbl_upp);
+    if (st->code_held) {
+        if (code_ptr)
+            UnholdMemory(code_ptr, 1024u);
+        UnholdMemory(tvect, 16u);
+    }
+    if (st->glob_held)
+        UnholdMemory((void *)&g_vbl_state, sizeof g_vbl_state);
+    if (st->st_held)
+        UnholdMemory(st, sizeof *st);
+    au_free(st);
+    return NULL;
+}
+
+static void vbl_stop(RecVblState *st)
+{
+    if (!st)
+        return;
+    if (st->installed_slot && g_vbl_api.SlotVRemove)
+        g_vbl_api.SlotVRemove(&st->task, (short)st->slot);
+    if (st->installed_sys && g_vbl_api.VRemove)
+        g_vbl_api.VRemove(&st->task);
+    g_vbl_state = NULL;
+    vbl_barrier();
+    if (st->vbl_upp) {
+        if (st->upp_held)
+            UnholdMemory(st->vbl_upp, 32u);
+        if (g_vbl_api.DisposeRoutineDescriptor)
+            g_vbl_api.DisposeRoutineDescriptor(st->vbl_upp);
+    }
+    if (st->code_held) {
+        void *tvect = (void *)vbl_callback_proc;
+        void *code_ptr = *(void *const *)tvect;
+        if (code_ptr)
+            UnholdMemory(code_ptr, 1024u);
+        UnholdMemory(tvect, 16u);
+    }
+    if (st->glob_held)
+        UnholdMemory((void *)&g_vbl_state, sizeof g_vbl_state);
+    if (st->st_held)
+        UnholdMemory(st, sizeof *st);
+    au_free(st);
+}
 
 enum {
     kPlainDBoxProc = 2,
@@ -49,6 +285,9 @@ struct RecPlayer {
     bool fs_mbar_hidden;
     bool fs_cursor_hidden;
     bool g3_skip_b;
+    bool vsync_enabled;
+    bool vbl_stalled;
+    RecVblState *vbl;
     int32_t seek_aud_target_ms;
     bool seek_wait_video;
     unsigned long seek_wait_tick;
@@ -651,6 +890,10 @@ static bool start_decoders(RecPlayer *p)
             /* G3 optimization: skip H.264 in-loop deblocking from frame 0 (~35-40% less decode CPU!) */
             vid_dec_set_skip(p->vdec, 2, 0);
         }
+        if (p->vdec && p->vsync_enabled && !p->vbl) {
+            p->vbl = vbl_start();
+            p->vbl_stalled = false;
+        }
     }
     p->g3_skip_b = false;
 
@@ -1147,6 +1390,20 @@ static void step_playing(RecPlayer *p)
                             if (p->seek_aud_target_ms >= 0)
                                 p->seek_aud_target_ms = (int32_t)s->pts_ms;
                         }
+                        /* VSync: wait for the exact CRT vertical blanking edge when on time
+                         * so CopyBits races ahead of scanline 0 with zero tearing. Skip wait
+                         * if running behind (late >= 25 ms) so G3 never drops extra frames. */
+                        if (p->vsync_enabled && p->vbl && !p->vbl_stalled && late < 90) {
+                            uint32_t cur_vbl = p->vbl->vbl_ticks;
+                            if (cur_vbl > 0) {
+                                unsigned long t0 = TickCount();
+                                while (p->vbl->vbl_ticks == cur_vbl && (TickCount() - t0) < 2UL) {
+                                    /* Wait for CRT beam retrace (<= ~13 ms on 75Hz iMac) */
+                                }
+                                if (p->vbl->vbl_ticks == cur_vbl)
+                                    p->vbl_stalled = true;
+                            }
+                        }
                         blit_gworld_to_window(p);
                     }
                 }
@@ -1214,6 +1471,7 @@ RecPlayer *rec_player_new(WindowPtr win, AuNet *net)
     p->net = net;
     p->seek_aud_target_ms = -1;
     p->volume = 256;
+    p->vsync_enabled = true;
     return p;
 }
 
@@ -1246,6 +1504,9 @@ void rec_player_stop(RecPlayer *p)
     p->adec = NULL;
     aud_mac_close(p->amac);
     p->amac = NULL;
+    vbl_stop(p->vbl);
+    p->vbl = NULL;
+    p->vbl_stalled = false;
     free_gworld(p);
     close_fs_win(p);
 
@@ -1520,6 +1781,22 @@ void rec_player_set_fullscreen(RecPlayer *p, bool on)
 }
 
 bool rec_player_is_fullscreen(const RecPlayer *p) { return p && p->fs_win != NULL; }
+
+void rec_player_set_vsync(RecPlayer *p, bool on)
+{
+    if (!p)
+        return;
+    p->vsync_enabled = on;
+    p->vbl_stalled = false;
+    if (on && p->vdec && p->state == PS_PLAYING && !p->vbl)
+        p->vbl = vbl_start();
+    else if (!on && p->vbl) {
+        vbl_stop(p->vbl);
+        p->vbl = NULL;
+    }
+}
+
+bool rec_player_get_vsync(const RecPlayer *p) { return p && p->vsync_enabled; }
 
 void rec_player_set_rect(RecPlayer *p, const Rect *player_rect)
 {
@@ -1803,9 +2080,10 @@ void rec_player_dump_debug(RecPlayer *p)
         return;
     }
     const char *sn = ((unsigned)p->state < 5u) ? kStNames[p->state] : "?";
-    dbg_log("PLAY", "State=%s paused=%d 2trk=%d webm=%d pos=%lu/%lu ms", sn, p->paused ? 1 : 0,
-            p->two_track ? 1 : 0, p->aud_is_webm ? 1 : 0, (unsigned long)rec_player_position_ms(p),
-            (unsigned long)rec_player_duration_ms(p));
+    dbg_log("PLAY", "State=%s paused=%d 2trk=%d webm=%d pos=%lu/%lu ms vsync=%d(slot=%d ticks=%lu)", sn,
+            p->paused ? 1 : 0, p->two_track ? 1 : 0, p->aud_is_webm ? 1 : 0, (unsigned long)rec_player_position_ms(p),
+            (unsigned long)rec_player_duration_ms(p), p->vsync_enabled ? 1 : 0, p->vbl ? p->vbl->slot : -1,
+            p->vbl ? (unsigned long)p->vbl->vbl_ticks : 0UL);
     if (p->v_sb) {
         dbg_log("PLAY", "v_sb: http=%d fetch=%d win=%lu+%lu/%lu tot=%lu err=%s", stream_buf_http_status(p->v_sb),
                 stream_buf_is_fetching(p->v_sb) ? 1 : 0, (unsigned long)stream_buf_win_start(p->v_sb),

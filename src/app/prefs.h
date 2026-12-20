@@ -15,6 +15,7 @@ typedef struct Mac9Prefs {
     bool use_recordilla;  /* use embedded Recordilla player engine */
     bool low_bw_audio;    /* prefer 48k HE-AAC (itag 139) over 128k AAC (itag 140) */
     bool grid_view;       /* true = YouTube-style thumbnail preview grid, false = classic list */
+    bool vsync;           /* sync video CopyBits to CRT/display VBL to eliminate tearing */
     bool check_updates;   /* check GitHub Releases on launch */
     bool ext_tab;         /* show extra preferences tab */
 } Mac9Prefs;

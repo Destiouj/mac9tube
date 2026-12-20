@@ -100,7 +100,8 @@ resource 'MENU' (132) {
 		"Use Recordilla Player", noIcon, noKey, noMark, plain;
 		"Low Bandwidth Audio (Opus)", noIcon, noKey, noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
-		"Grid View (Previews)", noIcon, "G", noMark, plain
+		"Grid View (Previews)", noIcon, "G", noMark, plain;
+		"VSync (Tear-Free)", noIcon, noKey, noMark, plain
 	}
 };
 
