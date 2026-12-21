@@ -10,6 +10,7 @@
 #include "media/vid_blit.h"
 #include "media/vid_dec.h"
 #include "media/webm_demux.h"
+#include "platform/macos9/clock_mac.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -333,6 +334,19 @@ struct RecPlayer {
     unsigned long vclock_start_tick;
     unsigned long last_paint_tick;
     unsigned long last_bar_tick;
+
+    /* Per-stage microsecond profiler (2-second rolling window -> Debug Log) */
+    uint32_t perf_win_start_ms;
+    uint32_t perf_dec_us;
+    uint32_t perf_yuv_us;
+    uint32_t perf_vsync_us;
+    uint32_t perf_copy_us;
+    uint32_t perf_aud_us;
+    uint32_t perf_net_us;
+    uint32_t perf_dec_calls;
+    uint32_t perf_frames_painted;
+    int32_t perf_max_late_ms;
+    char last_perf_line[160];
 
     /* Offscreen GWorld matching screen bit depth (16-bit or 32-bit) */
     GWorldPtr gw;
@@ -915,6 +929,12 @@ static bool start_decoders(RecPlayer *p)
     p->vclock_start_tick = TickCount();
     p->last_paint_tick = p->vclock_start_tick;
     p->last_bar_tick = p->vclock_start_tick;
+    p->perf_win_start_ms = au_mac_clock_ms();
+    p->perf_dec_us = p->perf_yuv_us = p->perf_vsync_us = p->perf_copy_us = 0;
+    p->perf_aud_us = p->perf_net_us = 0;
+    p->perf_dec_calls = p->perf_frames_painted = 0;
+    p->perf_max_late_ms = 0;
+    p->last_perf_line[0] = 0;
 
     /* Seek streams to initial_seek_ms (if recovering from 403) or first media byte offset */
     if (p->initial_seek_ms > 0) {
@@ -1203,6 +1223,7 @@ static void step_playing(RecPlayer *p)
     if (p->seek_wait_video && (TickCount() - p->seek_wait_tick) >= 90UL)
         p->seek_wait_video = false;
     if (p->adec && p->amac && !p->a_eof && !p->seek_wait_video) {
+        uint32_t aud_t0 = au_mac_clock_us();
         StreamBuf *asb = p->a_sb ? p->a_sb : p->v_sb;
         if (p->aud_is_webm) {
             if (p->seek_aud_target_ms >= 0) {
@@ -1284,6 +1305,7 @@ static void step_playing(RecPlayer *p)
             }
             aud_mac_idle(p->amac);
         }
+        p->perf_aud_us += (uint32_t)(au_mac_clock_us() - aud_t0);
     }
 
     /* 2. Feed Video synced to master audio clock */
@@ -1356,7 +1378,12 @@ static void step_playing(RecPlayer *p)
                 break;
             }
             VidFrame frame;
+            uint32_t dt0 = au_mac_clock_us();
             int rc = vid_dec_decode(p->vdec, ptr, s->size, &frame);
+            p->perf_dec_us += (uint32_t)(au_mac_clock_us() - dt0);
+            p->perf_dec_calls++;
+            if (late > p->perf_max_late_ms)
+                p->perf_max_late_ms = late;
             p->v_idx++;
             unsigned long now_tick = TickCount();
             bool force_paint = (now_tick - p->last_paint_tick) >= 15UL;
@@ -1378,10 +1405,12 @@ static void step_playing(RecPlayer *p)
                     Ptr base = pm ? GetPixBaseAddr(pm) : NULL;
                     int stride = pm ? ((**pm).rowBytes & 0x3FFF) : 0;
                     if (base && stride > 0) {
+                        uint32_t yt0 = au_mac_clock_us();
                         if (p->gw_depth == 16)
                             vid_blit_rgb16(&frame, (uint16_t *)base, stride, gw_w, gw_h);
                         else
                             vid_blit_rgb32(&frame, (uint32_t *)base, stride, gw_w, gw_h);
+                        p->perf_yuv_us += (uint32_t)(au_mac_clock_us() - yt0);
                         p->have_frame = true;
                         p->last_paint_tick = now_tick;
                         if (p->seek_wait_video) {
@@ -1392,25 +1421,61 @@ static void step_playing(RecPlayer *p)
                         }
                         /* VSync: wait for the exact CRT vertical blanking edge when on time
                          * so CopyBits races ahead of scanline 0 with zero tearing. Skip wait
-                         * if running behind (late >= 25 ms) so G3 never drops extra frames. */
+                         * if running behind (late >= 90 ms) so G3 never drops extra frames. */
                         if (p->vsync_enabled && p->vbl && !p->vbl_stalled && late < 90) {
                             uint32_t cur_vbl = p->vbl->vbl_ticks;
                             if (cur_vbl > 0) {
+                                uint32_t vt0 = au_mac_clock_us();
                                 unsigned long t0 = TickCount();
                                 while (p->vbl->vbl_ticks == cur_vbl && (TickCount() - t0) < 2UL) {
                                     /* Wait for CRT beam retrace (<= ~13 ms on 75Hz iMac) */
                                 }
+                                p->perf_vsync_us += (uint32_t)(au_mac_clock_us() - vt0);
                                 if (p->vbl->vbl_ticks == cur_vbl)
                                     p->vbl_stalled = true;
                             }
                         }
+                        uint32_t ct0 = au_mac_clock_us();
                         blit_gworld_to_window(p);
+                        p->perf_copy_us += (uint32_t)(au_mac_clock_us() - ct0);
+                        p->perf_frames_painted++;
                     }
                 }
                 break; /* Painted a frame; yield back to audio & event loop */
             }
             if (rc == 1 || now_tick != vid_start_tick)
                 break;
+        }
+    }
+
+    /* 2b. Emit 2-second rolling performance breakdown into Debug Log */
+    if (p->vdec) {
+        uint32_t now_clock_ms = au_mac_clock_ms();
+        uint32_t dt_ms = now_clock_ms - p->perf_win_start_ms;
+        if (dt_ms >= 2000u) {
+            uint32_t pf = p->perf_frames_painted;
+            uint32_t dc = p->perf_dec_calls;
+            unsigned long fps10 = (unsigned long)(((uint64_t)pf * 10000ULL) / (uint64_t)dt_ms);
+            unsigned long dec10 = dc > 0 ? (unsigned long)((uint64_t)p->perf_dec_us / ((uint64_t)dc * 100ULL)) : 0;
+            unsigned long yuv10 = pf > 0 ? (unsigned long)((uint64_t)p->perf_yuv_us / ((uint64_t)pf * 100ULL)) : 0;
+            unsigned long vs10 = pf > 0 ? (unsigned long)((uint64_t)p->perf_vsync_us / ((uint64_t)pf * 100ULL)) : 0;
+            unsigned long cb10 = pf > 0 ? (unsigned long)((uint64_t)p->perf_copy_us / ((uint64_t)pf * 100ULL)) : 0;
+            unsigned long aud_pct = (unsigned long)(((uint64_t)p->perf_aud_us / 10ULL) / (uint64_t)dt_ms);
+            unsigned long net_pct = (unsigned long)(((uint64_t)p->perf_net_us / 10ULL) / (uint64_t)dt_ms);
+            int dst_w = p->vid_dst_rect.right - p->vid_dst_rect.left;
+            int dst_h = p->vid_dst_rect.bottom - p->vid_dst_rect.top;
+            snprintf(p->last_perf_line, sizeof p->last_perf_line,
+                     "%lu.%lufps %db %dx%d>%dx%d d:%lu.%lu y:%lu.%lu v:%lu.%lu c:%lu.%lu a:%lu%% n:%lu%% L:%ld",
+                     fps10 / 10UL, fps10 % 10UL, p->gw_depth, p->gw_w, p->gw_h, dst_w, dst_h, dec10 / 10UL,
+                     dec10 % 10UL, yuv10 / 10UL, yuv10 % 10UL, vs10 / 10UL, vs10 % 10UL, cb10 / 10UL, cb10 % 10UL,
+                     aud_pct, net_pct, (long)p->perf_max_late_ms);
+            dbg_log("PERF", "%s", p->last_perf_line);
+
+            p->perf_win_start_ms = now_clock_ms;
+            p->perf_dec_us = p->perf_yuv_us = p->perf_vsync_us = p->perf_copy_us = 0;
+            p->perf_aud_us = p->perf_net_us = 0;
+            p->perf_dec_calls = p->perf_frames_painted = 0;
+            p->perf_max_late_ms = 0;
         }
     }
 
@@ -2072,6 +2137,12 @@ bool rec_player_consume_403(RecPlayer *p, uint32_t *out_resume_ms)
     return true;
 }
 
+void rec_player_note_net_us(RecPlayer *p, uint32_t us)
+{
+    if (p && p->state == PS_PLAYING && p->vdec)
+        p->perf_net_us += us;
+}
+
 void rec_player_dump_debug(RecPlayer *p)
 {
     static const char *const kStNames[5] = {"IDLE", "PROBE_MOOV", "PROBE_DASH", "PLAYING", "ERROR"};
@@ -2084,6 +2155,8 @@ void rec_player_dump_debug(RecPlayer *p)
             p->paused ? 1 : 0, p->two_track ? 1 : 0, p->aud_is_webm ? 1 : 0, (unsigned long)rec_player_position_ms(p),
             (unsigned long)rec_player_duration_ms(p), p->vsync_enabled ? 1 : 0, p->vbl ? p->vbl->slot : -1,
             p->vbl ? (unsigned long)p->vbl->vbl_ticks : 0UL);
+    if (p->last_perf_line[0])
+        dbg_log("PERF", "Last: %s", p->last_perf_line);
     if (p->v_sb) {
         dbg_log("PLAY", "v_sb: http=%d fetch=%d win=%lu+%lu/%lu tot=%lu err=%s", stream_buf_http_status(p->v_sb),
                 stream_buf_is_fetching(p->v_sb) ? 1 : 0, (unsigned long)stream_buf_win_start(p->v_sb),

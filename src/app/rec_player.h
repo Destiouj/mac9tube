@@ -59,6 +59,7 @@ bool rec_player_is_video_active(const RecPlayer *p);
 bool rec_player_needs_net(const RecPlayer *p);
 bool rec_player_consume_finished(RecPlayer *p);
 bool rec_player_consume_403(RecPlayer *p, uint32_t *out_resume_ms);
+void rec_player_note_net_us(RecPlayer *p, uint32_t us);
 void rec_player_dump_debug(RecPlayer *p);
 typedef struct RecCodecInfo {
     bool active;

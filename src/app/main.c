@@ -2112,6 +2112,7 @@ int main(void)
             last_ent_tick = now;
             au_mac_entropy_idle(g_app.entropy);
         }
+        uint32_t net_t0 = rec_vid ? au_mac_clock_us() : 0;
         if (g_app.net) {
             if ((playing && g_app.want_video && !prebuf && !dl && !yt_client_busy(g_app.yt) && !updater_busy()) ||
                 (rec_vid && !yt_client_busy(g_app.yt) && !updater_busy())) {
@@ -2128,6 +2129,8 @@ int main(void)
         }
         if (g_app.ot)
             au_ot_net_idle(g_app.ot);
+        if (rec_vid && g_app.rec)
+            rec_player_note_net_us(g_app.rec, (uint32_t)(au_mac_clock_us() - net_t0));
 
         if (g_app.yt)
             yt_client_idle(g_app.yt);
