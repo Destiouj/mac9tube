@@ -10,7 +10,7 @@
 enum {
     kFetchChunk = 384u * 1024u, /* 384 KB Keep-Alive chunks */
     kMinRefillRoom = 65536u,
-    kMaxNetRetries = 4
+    kMaxNetRetries = 8
 };
 
 struct StreamBuf {
@@ -38,7 +38,11 @@ struct StreamBuf {
     uint64_t fetch_got;
     int retries;
     bool pending_retry;
+    bool close_idle_on_retry;
     bool no_range;
+#ifdef RECORDILLA_MACOS9
+    unsigned long retry_after_tick;
+#endif
 
     bool has_err;
     int last_http_status;
@@ -105,6 +109,31 @@ static void sb_cb_data(void *ctx, AuHttpTransfer *t, const void *data, size_t le
     }
 }
 
+static void schedule_retry(StreamBuf *sb)
+{
+    static const unsigned long kBackoffTicks[kMaxNetRetries] = {0UL, 15UL, 30UL, 60UL, 90UL, 90UL, 90UL, 90UL};
+    int idx = sb->retries;
+    if (idx < 0)
+        idx = 0;
+    if (idx >= kMaxNetRetries)
+        idx = kMaxNetRetries - 1;
+    sb->retries++;
+    sb->pending_retry = true;
+    sb->close_idle_on_retry = true;
+#ifdef RECORDILLA_MACOS9
+    sb->retry_after_tick = TickCount() + kBackoffTicks[idx];
+#else
+    (void)kBackoffTicks;
+    (void)idx;
+#endif
+}
+
+static bool is_retryable_net_err(AuNetError err)
+{
+    return err == AU_NET_ERR_RESET || err == AU_NET_ERR_TIMEOUT || err == AU_NET_ERR_CONNECT ||
+           err == AU_NET_ERR_TLS || err == AU_NET_ERR_PROTOCOL;
+}
+
 static void sb_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
 {
     StreamBuf *sb = ctx;
@@ -114,18 +143,24 @@ static void sb_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
     if (sb->has_err)
         return;
     if (err != AU_NET_OK) {
-        if ((err == AU_NET_ERR_RESET || err == AU_NET_ERR_TIMEOUT) && !sb->no_range && sb->retries < kMaxNetRetries) {
-            sb->retries++;
-            sb->pending_retry = true;
+        if (is_retryable_net_err(err) && !sb->no_range && sb->retries < kMaxNetRetries) {
+            schedule_retry(sb);
             return;
         }
         snprintf(sb->err_msg, sizeof sb->err_msg, "Network error: %s", au_net_error_name(err));
         sb->has_err = true;
         return;
     }
-    if (sb->fetch_got == 0 || (sb->total_len > 0 && sb->win_start + sb->win_len >= sb->total_len))
+    if (sb->fetch_got == 0) {
+        if (sb->total_len > 0 && sb->win_start + sb->win_len < sb->total_len && !sb->no_range &&
+            sb->retries < kMaxNetRetries) {
+            schedule_retry(sb);
+            return;
+        }
         sb->got_eof = true;
-    else if (sb->total_len == 0 && sb->fetch_got < (sb->fetch_end - sb->fetch_start + 1u)) {
+    } else if (sb->total_len > 0 && sb->win_start + sb->win_len >= sb->total_len) {
+        sb->got_eof = true;
+    } else if (sb->total_len == 0 && sb->fetch_got < (sb->fetch_end - sb->fetch_start + 1u)) {
         sb->total_len = sb->win_start + sb->win_len;
         sb->got_eof = true;
     }
@@ -155,6 +190,7 @@ static void start_net_fetch(StreamBuf *sb)
     rq.dest = AU_DEST_EMPTY;
     rq.mode = AU_MODE_NO_CORS;
     rq.no_cache = true;
+    rq.no_fetch_meta = true;
     rq.range_start = (int64_t)start;
     rq.range_end = (int64_t)end;
     if (sb->ua[0])
@@ -171,6 +207,7 @@ static void start_net_fetch(StreamBuf *sb)
     sb->fetch_end = end;
     sb->fetch_got = 0;
     sb->pending_retry = false;
+    sb->close_idle_on_retry = false;
     sb->xfer = au_http_start(sb->net, &rq, &cb);
     au_http_request_free(&rq);
     if (!sb->xfer) {
@@ -317,11 +354,17 @@ void stream_buf_idle(StreamBuf *sb)
     if (!sb || sb->is_file || sb->has_err)
         return;
     if (sb->pending_retry && !sb->xfer) {
+#ifdef RECORDILLA_MACOS9
+        if ((long)(TickCount() - sb->retry_after_tick) < 0L)
+            return;
+#endif
+        if (sb->close_idle_on_retry && sb->net)
+            au_net_close_idle(sb->net);
         start_net_fetch(sb);
         return;
     }
     /* Proactively keep window full ahead over HTTP/1.1 Keep-Alive */
-    if (!sb->xfer && !sb->got_eof && (sb->cap - sb->win_len) >= kFetchChunk)
+    if (!sb->xfer && !sb->got_eof && !sb->pending_retry && (sb->cap - sb->win_len) >= kFetchChunk)
         start_net_fetch(sb);
 }
 
@@ -354,7 +397,7 @@ bool stream_buf_peek(StreamBuf *sb, uint64_t offset, size_t size, const uint8_t 
 
     /* Network stream: if target is inside the current window's future range, let fetch continue */
     if (offset >= sb->win_start && offset + (uint64_t)size <= sb->win_start + (uint64_t)sb->cap) {
-        if (!sb->xfer && !sb->got_eof)
+        if (!sb->xfer && !sb->got_eof && !sb->pending_retry)
             start_net_fetch(sb);
         return false;
     }
@@ -386,7 +429,7 @@ void stream_buf_consume_to(StreamBuf *sb, uint64_t min_off)
         memmove(sb->buf, sb->buf + drop, sb->win_len - drop);
         sb->win_len -= drop;
         sb->win_start += drop;
-        if (!sb->xfer && !sb->got_eof && (sb->cap - sb->win_len) >= kFetchChunk)
+        if (!sb->xfer && !sb->got_eof && !sb->pending_retry && (sb->cap - sb->win_len) >= kFetchChunk)
             start_net_fetch(sb);
     }
 }
@@ -410,6 +453,10 @@ void stream_buf_seek(StreamBuf *sb, uint64_t offset)
     sb->win_len = 0;
     sb->retries = 0;
     sb->pending_retry = false;
+    sb->close_idle_on_retry = false;
+#ifdef RECORDILLA_MACOS9
+    sb->retry_after_tick = 0;
+#endif
     start_net_fetch(sb);
 }
 
