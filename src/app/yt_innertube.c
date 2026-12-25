@@ -1219,7 +1219,7 @@ const char *yt_force_client_name(YtForceClient mode)
     case YT_CLIENT_IOS_PRODUCER:
         return "IOS_PRODUCER";
     case YT_CLIENT_IOS_OPUS:
-        return "VISIONOS 1.02 (Opus)";
+        return "VISIONOS 1.00 (Opus)";
     case YT_CLIENT_ANDROID:
         return "ANDROID (360p Muxed)";
     default:
@@ -1478,10 +1478,10 @@ static bool start_fetch_visitor_id(YtClient *yt, bool allow_fallback)
     yt->op = YT_OP_VISITOR_ID;
     yt->fallback_to_ios = allow_fallback;
     const char *body =
-        "{\"context\":{\"client\":{\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.02\",\"hl\":\"en\",\"gl\":\"US\"}}}";
+        "{\"context\":{\"client\":{\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.00\",\"hl\":\"en\",\"gl\":\"US\"}}}";
     dbg_log("YT", "Fetching VISIONOS visitorData...");
     return start_post_ex(yt, "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", YT_IOS_OPUS_UA, "101",
-                         "1.02", NULL, body, strlen(body));
+                         "1.00", NULL, body, strlen(body));
 }
 
 bool yt_client_prefetch_visitor(YtClient *yt)
@@ -1491,9 +1491,9 @@ bool yt_client_prefetch_visitor(YtClient *yt)
     yt->op = YT_OP_VISITOR_PREFETCH;
     yt->fallback_to_ios = false;
     const char *body =
-        "{\"context\":{\"client\":{\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.02\",\"hl\":\"en\",\"gl\":\"US\"}}}";
+        "{\"context\":{\"client\":{\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.00\",\"hl\":\"en\",\"gl\":\"US\"}}}";
     if (!start_post_ex(yt, "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", YT_IOS_OPUS_UA, "101",
-                       "1.02", NULL, body, strlen(body))) {
+                       "1.00", NULL, body, strlen(body))) {
         yt->op = YT_OP_NONE;
         return false;
     }
@@ -1513,14 +1513,14 @@ static bool start_player_visionos(YtClient *yt, const char *video_id, bool allow
     au_buf_puts(&body, "{\"videoId\":");
     append_json_escaped(&body, video_id);
     au_buf_puts(&body,
-                ",\"context\":{\"client\":{\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.02\","
+                ",\"context\":{\"client\":{\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.00\","
                 "\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\","
                 "\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\",\"hl\":\"en\",\"gl\":\"US\",\"visitorData\":");
     append_json_escaped(&body, yt->visitor_data);
     au_buf_puts(&body, "}},\"contentCheckOk\":true,\"racyCheckOk\":true}");
 
     bool ok = start_post_ex(yt, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", YT_IOS_OPUS_UA, "101",
-                            "1.02", yt->visitor_data, body.data, body.len);
+                            "1.00", yt->visitor_data, body.data, body.len);
     au_buf_free(&body);
     return ok;
 }
@@ -1540,7 +1540,7 @@ bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360
         dbg_log("YT", "Resolve %s via forced IOS_PRODUCER", video_id);
         ok = start_player_ios(yt, video_id, false);
     } else if (yt->force_client == YT_CLIENT_IOS_OPUS) {
-        dbg_log("YT", "Resolve %s via forced VISIONOS 1.02", video_id);
+        dbg_log("YT", "Resolve %s via forced VISIONOS 1.00", video_id);
         ok = start_player_visionos(yt, video_id, false);
     } else if (yt->force_client == YT_CLIENT_ANDROID) {
         dbg_log("YT", "Resolve %s via forced ANDROID", video_id);
@@ -1673,7 +1673,7 @@ void yt_client_idle(YtClient *yt)
             snprintf(info.stream_ua, sizeof info.stream_ua, "%s",
                      op == YT_OP_PLAYER_ANDROID_VR ? YT_IOS_OPUS_UA : YT_ANDROID_UA);
             snprintf(info.client_used, sizeof info.client_used, "%s",
-                     op == YT_OP_PLAYER_ANDROID_VR ? "VISIONOS 1.02" : "ANDROID");
+                     op == YT_OP_PLAYER_ANDROID_VR ? "VISIONOS 1.00" : "ANDROID");
             dbg_log("YT", "Resolved %s via %s (fmts=%d opus=%d aud=%d)", vid, info.client_used, info.video_fmt_count,
                     info.opus_itag, info.audio_itag);
             yt->player_cb = NULL;
@@ -1687,7 +1687,7 @@ void yt_client_idle(YtClient *yt)
         if (op == YT_OP_PLAYER_ANDROID_VR)
             yt->visitor_data[0] = 0; /* refresh visitorData next time */
         dbg_log("YT", "%s unusable for %s (%s) -> fallback to IOS_PRODUCER",
-                op == YT_OP_PLAYER_ANDROID_VR ? "VISIONOS 1.02" : "ANDROID", vid,
+                op == YT_OP_PLAYER_ANDROID_VR ? "VISIONOS 1.00" : "ANDROID", vid,
                 info.error[0] ? info.error : (err[0] ? err : "no matching format"));
         yt_media_info_free(&info);
         if (start_player_ios(yt, vid, true))
@@ -1808,7 +1808,7 @@ void yt_client_idle(YtClient *yt)
             yt_parse_player_json(vid, resp.data, resp.len, &info);
         if (op == YT_OP_PLAYER_ANDROID_VR) {
             snprintf(info.stream_ua, sizeof info.stream_ua, "%s", YT_IOS_OPUS_UA);
-            snprintf(info.client_used, sizeof info.client_used, "VISIONOS 1.02");
+            snprintf(info.client_used, sizeof info.client_used, "VISIONOS 1.00");
         } else if (op == YT_OP_PLAYER_ANDROID) {
             snprintf(info.stream_ua, sizeof info.stream_ua, "%s", YT_ANDROID_UA);
             snprintf(info.client_used, sizeof info.client_used, "ANDROID");
