@@ -1327,7 +1327,8 @@ static bool start_post_ex(YtClient *yt, const char *url, const char *ua, const c
     if (client_id && client_id[0]) {
         if (yt->last_client_id[0] && strcmp(yt->last_client_id, client_id) != 0) {
             au_net_close_idle(yt->net);
-            dbg_vlog("YT", "Client switch %s -> %s: closed idle conns", yt->last_client_id, client_id);
+            if (dbg_verbose())
+                dbg_log("YT", "Client switch %s -> %s: closed idle conns", yt->last_client_id, client_id);
         }
         snprintf(yt->last_client_id, sizeof yt->last_client_id, "%s", client_id);
     }
