@@ -39,17 +39,45 @@ static struct {
     AvcSetSkipFn set_skip;
 } AVC;
 
+enum {
+    kAvcAllocMallocMagic = 0x4D414C36UL, /* 'MAL6' */
+    kAvcAllocTempMagic = 0x544D5036UL    /* 'TMP6' */
+};
+
+typedef struct AvcAllocHdr {
+    uint32_t magic;
+    void *raw; /* malloc ptr or TempNewHandle Handle */
+} AvcAllocHdr;
+
 static void *avc_alloc_16(void *opaque, unsigned long size)
 {
     (void)opaque;
     if (size == 0)
         size = 16;
-    /* 16-byte aligned wrapper storing raw base pointer right before returned addr */
-    void *raw = malloc((size_t)size + 24u);
+
+    /* Put large H.264 frame buffers (>= 32 KB) in Mac OS 9 Temporary Memory so the
+     * Application Heap stays roomy (avoids heap compaction pauses when AppFree is low). */
+    if (size >= 32768UL) {
+        OSErr err = noErr;
+        Handle h = TempNewHandle((Size)(size + sizeof(AvcAllocHdr) + 16u), &err);
+        if (h && err == noErr) {
+            HLock(h);
+            void *base = *h;
+            uintptr_t p = ((uintptr_t)base + sizeof(AvcAllocHdr) + 15u) & ~(uintptr_t)15u;
+            AvcAllocHdr *hdr = ((AvcAllocHdr *)p) - 1;
+            hdr->magic = kAvcAllocTempMagic;
+            hdr->raw = (void *)h;
+            return (void *)p;
+        }
+    }
+
+    void *raw = malloc((size_t)size + sizeof(AvcAllocHdr) + 16u);
     if (!raw)
         return NULL;
-    uintptr_t p = ((uintptr_t)raw + sizeof(void *) + 15u) & ~(uintptr_t)15u;
-    ((void **)p)[-1] = raw;
+    uintptr_t p = ((uintptr_t)raw + sizeof(AvcAllocHdr) + 15u) & ~(uintptr_t)15u;
+    AvcAllocHdr *hdr = ((AvcAllocHdr *)p) - 1;
+    hdr->magic = kAvcAllocMallocMagic;
+    hdr->raw = raw;
     return (void *)p;
 }
 
@@ -58,8 +86,17 @@ static void avc_free_16(void *opaque, void *ptr)
     (void)opaque;
     if (!ptr)
         return;
-    void *raw = ((void **)ptr)[-1];
-    free(raw);
+    AvcAllocHdr *hdr = ((AvcAllocHdr *)ptr) - 1;
+    if (hdr->magic == kAvcAllocTempMagic && hdr->raw) {
+        Handle h = (Handle)hdr->raw;
+        hdr->magic = 0;
+        HUnlock(h);
+        DisposeHandle(h);
+    } else if (hdr->magic == kAvcAllocMallocMagic && hdr->raw) {
+        void *raw = hdr->raw;
+        hdr->magic = 0;
+        free(raw);
+    }
 }
 
 static Ptr avc_sym(ConnectionID conn, const unsigned char *name)

@@ -55,6 +55,8 @@ typedef struct RecVblState {
     volatile uint32_t vbl_ticks;
     void *vbl_upp;
     int slot;
+    uint32_t start_ms;
+    int consecutive_timeouts;
     bool installed_slot;
     bool installed_sys;
     bool st_held;
@@ -177,6 +179,7 @@ static RecVblState *vbl_start(void)
     st->task.vblPhase = 0;
 
     g_vbl_state = st;
+    st->start_ms = au_mac_clock_ms();
     vbl_barrier();
 
     int slot = 0;
@@ -249,6 +252,29 @@ static void vbl_stop(RecVblState *st)
     if (st->st_held)
         UnholdMemory(st, sizeof *st);
     au_free(st);
+}
+
+static void vbl_check_fallback(RecVblState *st)
+{
+    if (!st || !st->installed_slot || st->installed_sys || st->vbl_ticks > 0)
+        return;
+    if ((au_mac_clock_ms() - st->start_ms) < 250u)
+        return;
+    /* SlotVInstall on this PCI slot never fired: switch to system VInstall */
+    if (g_vbl_api.SlotVRemove)
+        g_vbl_api.SlotVRemove(&st->task, (short)st->slot);
+    st->installed_slot = false;
+    st->task.qLink = NULL;
+    st->task.qType = 1;
+    st->task.vblCount = 1;
+    st->task.vblPhase = 0;
+    if (g_vbl_api.VInstall && g_vbl_api.VRemove && g_vbl_api.VInstall(&st->task) == noErr) {
+        st->installed_sys = true;
+        st->start_ms = au_mac_clock_ms();
+        dbg_log("VBL", "Slot %d silent (0 ticks) -> switched to system VInstall", st->slot);
+    } else {
+        dbg_log("VBL", "Slot %d silent (0 ticks) and VInstall unavailable", st->slot);
+    }
 }
 
 enum {
@@ -345,6 +371,7 @@ struct RecPlayer {
     uint32_t perf_net_us;
     uint32_t perf_dec_calls;
     uint32_t perf_frames_painted;
+    uint32_t perf_vbl_start;
     int32_t perf_max_late_ms;
     char last_perf_line[160];
 
@@ -933,6 +960,7 @@ static bool start_decoders(RecPlayer *p)
     p->perf_dec_us = p->perf_yuv_us = p->perf_vsync_us = p->perf_copy_us = 0;
     p->perf_aud_us = p->perf_net_us = 0;
     p->perf_dec_calls = p->perf_frames_painted = 0;
+    p->perf_vbl_start = p->vbl ? p->vbl->vbl_ticks : 0;
     p->perf_max_late_ms = 0;
     p->last_perf_line[0] = 0;
 
@@ -1322,11 +1350,15 @@ static void step_playing(RecPlayer *p)
                 break;
             }
             const Mp4Sample *s = &p->v_demux.video.samples[p->v_idx];
-            if (!p->seek_wait_video && s->pts_ms > now_ms + 12u)
+            /* Pace H.264 decoder INPUT by monotonic dts_ms (NOT pts_ms!), because P-frames
+             * have pts = dts + 125..250 ms for B-frame reordering; gating on pts_ms stalls
+             * every mini-GOP for 250 ms and triggers false late-frame resets! */
+            uint32_t feed_ms = s->dts_ms;
+            if (!p->seek_wait_video && feed_ms > now_ms + 16u)
                 break;
 
             /* Adaptive G3/slow-CPU frame-sync rescue */
-            int32_t late = (int32_t)now_ms - (int32_t)s->pts_ms;
+            int32_t late = (int32_t)now_ms - (int32_t)feed_ms;
             if (is_g3) {
                 /* G3: keep deblocking off (skip_loop=2); hysteresis B-frame drop so decode never yo-yos */
                 if (late > 80)
@@ -1359,7 +1391,7 @@ static void step_playing(RecPlayer *p)
                 /* Fast-forward to a newer keyframe inside current moof/moov if one already passed */
                 uint32_t best_kf = p->v_idx;
                 for (uint32_t k = p->v_idx + 1; k < p->v_demux.video.sample_count; k++) {
-                    if (p->v_demux.video.samples[k].pts_ms > now_ms)
+                    if (p->v_demux.video.samples[k].dts_ms > now_ms)
                         break;
                     if (p->v_demux.video.samples[k].is_key)
                         best_kf = k;
@@ -1420,19 +1452,26 @@ static void step_playing(RecPlayer *p)
                                 p->seek_aud_target_ms = (int32_t)s->pts_ms;
                         }
                         /* VSync: wait for the exact CRT vertical blanking edge when on time
-                         * so CopyBits races ahead of scanline 0 with zero tearing. Skip wait
-                         * if running behind (late >= 90 ms) so G3 never drops extra frames. */
-                        if (p->vsync_enabled && p->vbl && !p->vbl_stalled && late < 90) {
-                            uint32_t cur_vbl = p->vbl->vbl_ticks;
-                            if (cur_vbl > 0) {
-                                uint32_t vt0 = au_mac_clock_us();
-                                unsigned long t0 = TickCount();
-                                while (p->vbl->vbl_ticks == cur_vbl && (TickCount() - t0) < 2UL) {
-                                    /* Wait for CRT beam retrace (<= ~13 ms on 75Hz iMac) */
+                         * so CopyBits races ahead of scanline 0 with zero tearing. Uses a
+                         * 22 ms microsecond timeout (never TickCount<2!) and auto-falls back
+                         * to VInstall if SlotVInstall never ticks on this PCI display slot. */
+                        if (p->vsync_enabled && p->vbl && !p->vbl_stalled) {
+                            vbl_check_fallback(p->vbl);
+                            if (late < 120) {
+                                uint32_t cur_vbl = p->vbl->vbl_ticks;
+                                if (cur_vbl > 0) {
+                                    uint32_t vt0 = au_mac_clock_us();
+                                    while (p->vbl->vbl_ticks == cur_vbl && (uint32_t)(au_mac_clock_us() - vt0) < 22000u) {
+                                        /* Wait for CRT beam retrace */
+                                    }
+                                    p->perf_vsync_us += (uint32_t)(au_mac_clock_us() - vt0);
+                                    if (p->vbl->vbl_ticks == cur_vbl) {
+                                        if (++p->vbl->consecutive_timeouts >= 5)
+                                            p->vbl_stalled = true;
+                                    } else {
+                                        p->vbl->consecutive_timeouts = 0;
+                                    }
                                 }
-                                p->perf_vsync_us += (uint32_t)(au_mac_clock_us() - vt0);
-                                if (p->vbl->vbl_ticks == cur_vbl)
-                                    p->vbl_stalled = true;
                             }
                         }
                         uint32_t ct0 = au_mac_clock_us();
@@ -1462,13 +1501,14 @@ static void step_playing(RecPlayer *p)
             unsigned long cb10 = pf > 0 ? (unsigned long)((uint64_t)p->perf_copy_us / ((uint64_t)pf * 100ULL)) : 0;
             unsigned long aud_pct = (unsigned long)(((uint64_t)p->perf_aud_us / 10ULL) / (uint64_t)dt_ms);
             unsigned long net_pct = (unsigned long)(((uint64_t)p->perf_net_us / 10ULL) / (uint64_t)dt_ms);
-            int dst_w = p->vid_dst_rect.right - p->vid_dst_rect.left;
-            int dst_h = p->vid_dst_rect.bottom - p->vid_dst_rect.top;
+            uint32_t cur_vbl_t = p->vbl ? p->vbl->vbl_ticks : 0;
+            unsigned long vbl_hz = (unsigned long)(((uint64_t)(cur_vbl_t - p->perf_vbl_start) * 1000ULL) / (uint64_t)dt_ms);
+            p->perf_vbl_start = cur_vbl_t;
             snprintf(p->last_perf_line, sizeof p->last_perf_line,
-                     "%lu.%lufps %db %dx%d>%dx%d d:%lu.%lu y:%lu.%lu v:%lu.%lu c:%lu.%lu a:%lu%% n:%lu%% L:%ld",
-                     fps10 / 10UL, fps10 % 10UL, p->gw_depth, p->gw_w, p->gw_h, dst_w, dst_h, dec10 / 10UL,
-                     dec10 % 10UL, yuv10 / 10UL, yuv10 % 10UL, vs10 / 10UL, vs10 % 10UL, cb10 / 10UL, cb10 % 10UL,
-                     aud_pct, net_pct, (long)p->perf_max_late_ms);
+                     "%lu.%lufps %db %dx%d d:%lu.%lu y:%lu.%lu v:%lu.%lu(%luHz) c:%lu.%lu a:%lu%% n:%lu%% L:%ld",
+                     fps10 / 10UL, fps10 % 10UL, p->gw_depth, p->gw_w, p->gw_h, dec10 / 10UL, dec10 % 10UL,
+                     yuv10 / 10UL, yuv10 % 10UL, vs10 / 10UL, vs10 % 10UL, vbl_hz, cb10 / 10UL, cb10 % 10UL, aud_pct,
+                     net_pct, (long)p->perf_max_late_ms);
             dbg_log("PERF", "%s", p->last_perf_line);
 
             p->perf_win_start_ms = now_clock_ms;
