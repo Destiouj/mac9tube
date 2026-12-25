@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #define YT_IOS_UA "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+#define YT_IOS_STD_UA "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 #define YT_IOS_OPUS_UA                                                                                                 \
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 "            \
     "Safari/605.1.15"
@@ -115,6 +116,10 @@ bool yt_client_busy(const YtClient *yt);
 
 typedef void (*YtSearchDoneFn)(void *ctx, const YtSearchResult *res);
 typedef void (*YtPlayerDoneFn)(void *ctx, YtMediaInfo *info);
+
+/* Quietly pre-fetches VISIONOS visitorData at startup so it is already warm
+ * before the user searches or plays their first video. */
+bool yt_client_prefetch_visitor(YtClient *yt);
 
 /* Starts an async YouTube search (WEB Innertube). Calls cb on completion. */
 bool yt_client_search(YtClient *yt, const char *query, YtSearchDoneFn cb, void *ctx);

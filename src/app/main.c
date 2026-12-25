@@ -2010,6 +2010,8 @@ int main(void)
     rec_player_set_vsync(g_app.rec, g_app.prefs.vsync);
     g_app.want_video = g_app.prefs.default_video;
     updater_init(g_app.net, &g_app.running, g_app.prefs.check_updates, set_banner);
+    if (g_app.yt)
+        yt_client_prefetch_visitor(g_app.yt);
     if (!g_app.prefs.use_recordilla && !qt_stream_available())
         set_banner("QuickTime 6 not found.");
     else if (!g_app.banner_msg[0])

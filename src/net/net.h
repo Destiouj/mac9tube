@@ -200,6 +200,7 @@ typedef struct AuHttpRequest {
     bool history;
     bool omit_credentials; /* no cookies, no HTTP auth */
     bool no_cache;         /* neither read nor fill the HTTP cache (blocklist downloads) */
+    bool no_fetch_meta;    /* omit browser Sec-Fetch-* headers (native API requests) */
     bool manual_redirect;  /* deliver 3xx responses instead of following */
     bool allow_http_fallback; /* HTTPS-first: the user confirmed plain http */
     int64_t range_start, range_end; /* bytes=start-end; -1: none / open */

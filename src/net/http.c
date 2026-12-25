@@ -115,6 +115,7 @@ struct AuHttpTransfer {
     bool shared_waited; /* has waited once; never waits again */
     bool resp_begun;    /* the response head was delivered (cache_w set then if it is being stored) */
     bool no_cache; /* AuHttpRequest.no_cache */
+    bool no_fetch_meta; /* AuHttpRequest.no_fetch_meta */
     bool websocket;   /* AuHttpRequest.websocket */
     char ws_key[25];  /* the Sec-WebSocket-Key of the last attempt */
     bool https_first_upgrade; /* this attempt is an HTTPS-first upgrade */
@@ -442,6 +443,7 @@ AuHttpTransfer *au_http_start(AuNet *net, AuHttpRequest *rq, const AuHttpCallbac
     t->history = rq->history && !rq->reload;
     t->omit_credentials = rq->omit_credentials;
     t->no_cache = rq->no_cache;
+    t->no_fetch_meta = rq->no_fetch_meta;
     t->manual_redirect = rq->manual_redirect;
     t->allow_http_fallback = rq->allow_http_fallback;
     t->range_start = rq->range_start;
@@ -1257,8 +1259,8 @@ static void build_request(AuHttpTransfer *t, Conn *c)
             au_url_free(&r);
         }
     }
-    /* Fetch metadata: only to potentially trustworthy URLs. */
-    if (au_url_trustworthy(&t->url)) {
+    /* Fetch metadata: only to potentially trustworthy URLs (omitted for non-browser API calls). */
+    if (!t->no_fetch_meta && au_url_trustworthy(&t->url)) {
         au_buf_printf(&b, "Sec-Fetch-Site: %s\r\n", au_sec_fetch_site(t->referrer, &t->url));
         au_buf_printf(&b, "Sec-Fetch-Mode: %s\r\n", t->websocket ? "websocket" : au_sec_fetch_mode(t->mode));
         au_buf_printf(&b, "Sec-Fetch-Dest: %s\r\n", t->websocket ? "websocket" : au_sec_fetch_dest(t->dest));
