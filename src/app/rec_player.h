@@ -59,6 +59,8 @@ bool rec_player_is_video_active(const RecPlayer *p);
 bool rec_player_needs_net(const RecPlayer *p);
 bool rec_player_consume_finished(RecPlayer *p);
 bool rec_player_consume_403(RecPlayer *p, uint32_t *out_resume_ms);
+void rec_player_apply_refresh(RecPlayer *p, const char *primary_url, const char *audio_url, const char *user_agent);
+void rec_player_fail_refresh(RecPlayer *p, const char *msg);
 void rec_player_note_net_us(RecPlayer *p, uint32_t us);
 void rec_player_dump_debug(RecPlayer *p);
 typedef struct RecCodecInfo {

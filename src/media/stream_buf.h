@@ -55,7 +55,11 @@ uint64_t stream_buf_total_len(const StreamBuf *sb);
 size_t stream_buf_buffered_ahead(const StreamBuf *sb, uint64_t from_off);
 bool stream_buf_eof(const StreamBuf *sb, uint64_t offset);
 bool stream_buf_has_error(const StreamBuf *sb);
+bool stream_buf_needs_refresh(const StreamBuf *sb);
 const char *stream_buf_error(const StreamBuf *sb);
+/* Hot-swaps the stream URL & UA in-place (preserving buffered RAM window) and resumes fetching. */
+void stream_buf_set_url(StreamBuf *sb, const char *url, const char *user_agent);
+void stream_buf_fail(StreamBuf *sb, const char *msg);
 int stream_buf_http_status(const StreamBuf *sb);
 int stream_buf_retry_count(const StreamBuf *sb);
 uint64_t stream_buf_win_start(const StreamBuf *sb);

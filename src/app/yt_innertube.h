@@ -134,6 +134,9 @@ bool yt_client_playlist(YtClient *yt, const char *playlist_id, YtSearchDoneFn cb
 bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360, bool prefer_opus, YtPlayerDoneFn cb,
                        void *ctx);
 
+/* Resolves directly via VISIONOS 1.00 (fresh visitorData + direct WebM Opus + H.264). */
+bool yt_client_resolve_visionos(YtClient *yt, const char *video_id, YtPlayerDoneFn cb, void *ctx);
+
 /* Resolves directly via IOS_PRODUCER (seek-safe 0-100% HTTP 206, zero PO-token 403 wall). */
 bool yt_client_resolve_producer(YtClient *yt, const char *video_id, YtPlayerDoneFn cb, void *ctx);
 

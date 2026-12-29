@@ -48,6 +48,7 @@ struct StreamBuf {
 #endif
 
     bool has_err;
+    bool needs_refresh;
     int last_http_status;
     char err_msg[160];
 };
@@ -73,6 +74,15 @@ static void sb_cb_response(void *ctx, AuHttpTransfer *t, const AuHttpResponse *r
     StreamBuf *sb = ctx;
     if (!sb || t != sb->xfer)
         return;
+    if (r->status == 403) {
+        /* Signal in-place URL refresh instead of killing the buffered RAM window! */
+        sb->last_http_status = 403;
+        sb->needs_refresh = true;
+        snprintf(sb->err_msg, sizeof sb->err_msg, "HTTP error 403");
+        sb->xfer = NULL;
+        au_http_cancel(t);
+        return;
+    }
     if (r->status < 200 || r->status >= 300) {
         sb->last_http_status = r->status;
         snprintf(sb->err_msg, sizeof sb->err_msg, "HTTP error %d", r->status);
@@ -171,7 +181,7 @@ static void sb_cb_done(void *ctx, AuHttpTransfer *t, AuNetError err)
 
 static void start_net_fetch(StreamBuf *sb)
 {
-    if (!sb || sb->is_file || !sb->net || !sb->url || sb->xfer || sb->has_err)
+    if (!sb || sb->is_file || !sb->net || !sb->url || sb->xfer || sb->has_err || sb->needs_refresh)
         return;
     uint64_t start = sb->win_start + sb->win_len;
     if (sb->total_len > 0 && start >= sb->total_len) {
@@ -381,7 +391,7 @@ void stream_buf_close(StreamBuf *sb)
 
 void stream_buf_idle(StreamBuf *sb)
 {
-    if (!sb || sb->is_file || sb->has_err)
+    if (!sb || sb->is_file || sb->has_err || sb->needs_refresh)
         return;
     if (sb->pending_retry && !sb->xfer) {
 #ifdef RECORDILLA_MACOS9
@@ -427,10 +437,12 @@ bool stream_buf_peek(StreamBuf *sb, uint64_t offset, size_t size, const uint8_t 
 
     /* Network stream: if target is inside the current window's future range, let fetch continue */
     if (offset >= sb->win_start && offset + (uint64_t)size <= sb->win_start + (uint64_t)sb->cap) {
-        if (!sb->xfer && !sb->got_eof && !sb->pending_retry)
+        if (!sb->xfer && !sb->got_eof && !sb->pending_retry && !sb->needs_refresh)
             start_net_fetch(sb);
         return false;
     }
+    if (sb->needs_refresh)
+        return false;
     /* Target is outside current window (seek or sample bigger than remaining room): reposition */
     stream_buf_seek(sb, offset);
     return false;
@@ -509,7 +521,45 @@ bool stream_buf_eof(const StreamBuf *sb, uint64_t offset)
 }
 
 bool stream_buf_has_error(const StreamBuf *sb) { return sb && sb->has_err; }
+bool stream_buf_needs_refresh(const StreamBuf *sb) { return sb && sb->needs_refresh; }
 const char *stream_buf_error(const StreamBuf *sb) { return sb ? sb->err_msg : ""; }
+
+void stream_buf_set_url(StreamBuf *sb, const char *url, const char *user_agent)
+{
+    if (!sb || sb->is_file || !url || !url[0])
+        return;
+    if (sb->xfer) {
+        au_http_cancel(sb->xfer);
+        sb->xfer = NULL;
+    }
+    au_free(sb->url);
+    sb->url = au_strndup(url, strlen(url));
+    if (user_agent)
+        snprintf(sb->ua, sizeof sb->ua, "%s", user_agent);
+    sb->has_err = false;
+    sb->needs_refresh = false;
+    sb->retries = 0;
+    sb->pending_retry = false;
+    sb->close_idle_on_retry = false;
+    sb->last_http_status = 0;
+    sb->err_msg[0] = 0;
+#ifdef RECORDILLA_MACOS9
+    sb->retry_after_tick = 0;
+#endif
+    if (sb->net)
+        au_net_close_idle(sb->net);
+    if (!sb->got_eof && (sb->cap - sb->win_len) >= kMinRefillRoom)
+        start_net_fetch(sb);
+}
+
+void stream_buf_fail(StreamBuf *sb, const char *msg)
+{
+    if (!sb)
+        return;
+    sb->needs_refresh = false;
+    sb->has_err = true;
+    snprintf(sb->err_msg, sizeof sb->err_msg, "%s", (msg && msg[0]) ? msg : "Stream error");
+}
 int stream_buf_http_status(const StreamBuf *sb) { return sb ? sb->last_http_status : 0; }
 int stream_buf_retry_count(const StreamBuf *sb) { return sb ? sb->retries : 0; }
 uint64_t stream_buf_win_start(const StreamBuf *sb) { return sb ? sb->win_start : 0; }

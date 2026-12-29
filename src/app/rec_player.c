@@ -426,6 +426,8 @@ struct RecPlayer {
     uint32_t last_seek_target_ms;
     bool err_403_pending;
     uint32_t err_403_resume_ms;
+    bool refresh_in_flight;
+    int refresh_attempts;
     uint16_t volume;
 
     /* Streams & demuxers */
@@ -1305,20 +1307,34 @@ static bool start_decoders(RecPlayer *p)
 
 /* ---- Probing ---- */
 
+static bool request_url_refresh(RecPlayer *p, const char *which, StreamBuf *sb, const char *reason)
+{
+    if (!p || !sb || p->refresh_in_flight || p->refresh_attempts >= 8)
+        return false;
+    uint32_t resume = p->initial_seek_ms;
+    if (p->state == PS_PLAYING)
+        resume = (p->seek_wait_video || p->seek_aud_target_ms >= 0) ? p->last_seek_target_ms
+                                                                    : rec_player_position_ms(p);
+    p->refresh_in_flight = true;
+    p->refresh_attempts++;
+    p->err_403_pending = true;
+    p->err_403_resume_ms = resume;
+    dbg_log("403", "%s %s (HTTP %d, range %lu-%lu / %lu) -> seamless VISIONOS refresh #%d", which,
+            reason ? reason : "refresh", stream_buf_http_status(sb), (unsigned long)stream_buf_fetch_start(sb),
+            (unsigned long)stream_buf_fetch_end(sb), (unsigned long)stream_buf_total_len(sb), p->refresh_attempts);
+    return true;
+}
+
 static void handle_sb_error(RecPlayer *p, const char *which, StreamBuf *sb)
 {
+    if (p->refresh_in_flight)
+        return;
     int st = stream_buf_http_status(sb);
     dbg_log("NET", "%s stream error: %s (HTTP %d, range %lu-%lu / %lu)", which, stream_buf_error(sb), st,
             (unsigned long)stream_buf_fetch_start(sb), (unsigned long)stream_buf_fetch_end(sb),
             (unsigned long)stream_buf_total_len(sb));
-    if (st == 403) {
-        uint32_t resume = p->initial_seek_ms;
-        if (p->state == PS_PLAYING)
-            resume = (p->seek_wait_video || p->seek_aud_target_ms >= 0) ? p->last_seek_target_ms
-                                                                        : rec_player_position_ms(p);
-        p->err_403_pending = true;
-        p->err_403_resume_ms = resume;
-    }
+    if (request_url_refresh(p, which, sb, stream_buf_error(sb)))
+        return;
     set_error(p, stream_buf_error(sb));
 }
 
@@ -1326,6 +1342,11 @@ static void step_probe_moov(RecPlayer *p)
 {
     if (!p->v_sb)
         return;
+    if (stream_buf_needs_refresh(p->v_sb)) {
+        if (!p->refresh_in_flight && !request_url_refresh(p, "primary", p->v_sb, "HTTP 403"))
+            handle_sb_error(p, "primary", p->v_sb);
+        return;
+    }
     if (stream_buf_has_error(p->v_sb)) {
         handle_sb_error(p, "primary", p->v_sb);
         return;
@@ -1436,6 +1457,16 @@ static void step_probe_moov(RecPlayer *p)
 
 static void step_probe_dash(RecPlayer *p)
 {
+    if (p->a_sb && stream_buf_needs_refresh(p->a_sb)) {
+        if (!p->refresh_in_flight && !request_url_refresh(p, "audio", p->a_sb, "HTTP 403"))
+            handle_sb_error(p, "audio", p->a_sb);
+        return;
+    }
+    if (p->v_sb && stream_buf_needs_refresh(p->v_sb)) {
+        if (!p->refresh_in_flight && !request_url_refresh(p, "video", p->v_sb, "HTTP 403"))
+            handle_sb_error(p, "video", p->v_sb);
+        return;
+    }
     if (p->a_sb && stream_buf_has_error(p->a_sb)) {
         handle_sb_error(p, "audio", p->a_sb);
         return;
@@ -1548,13 +1579,27 @@ static bool ensure_dash_moof(StreamBuf *sb, Mp4Demux *d, bool for_video, int *se
 
 static void step_playing(RecPlayer *p)
 {
+    if (p->v_sb && stream_buf_needs_refresh(p->v_sb) && !p->refresh_in_flight) {
+        if (!request_url_refresh(p, "video/primary", p->v_sb, "HTTP 403")) {
+            handle_sb_error(p, "video/primary", p->v_sb);
+            return;
+        }
+    }
+    if (p->a_sb && stream_buf_needs_refresh(p->a_sb) && !p->refresh_in_flight) {
+        if (!request_url_refresh(p, "audio", p->a_sb, "HTTP 403")) {
+            handle_sb_error(p, "audio", p->a_sb);
+            return;
+        }
+    }
     if (p->v_sb && stream_buf_has_error(p->v_sb)) {
         handle_sb_error(p, "video/primary", p->v_sb);
-        return;
+        if (p->state == PS_ERROR)
+            return;
     }
     if (p->a_sb && stream_buf_has_error(p->a_sb)) {
         handle_sb_error(p, "audio", p->a_sb);
-        return;
+        if (p->state == PS_ERROR)
+            return;
     }
     if (p->v_sb) {
         int vr = stream_buf_retry_count(p->v_sb);
@@ -2036,6 +2081,10 @@ void rec_player_stop(RecPlayer *p)
     p->last_seek_target_ms = 0;
     p->err_403_pending = false;
     p->err_403_resume_ms = 0;
+    p->refresh_in_flight = false;
+    p->refresh_attempts = 0;
+    p->last_v_retry_log = 0;
+    p->last_a_retry_log = 0;
     p->probe_off = 0;
     p->moov_off = 0;
     p->moov_size = 0;
@@ -2585,6 +2634,33 @@ bool rec_player_consume_403(RecPlayer *p, uint32_t *out_resume_ms)
     if (out_resume_ms)
         *out_resume_ms = p->err_403_resume_ms;
     return true;
+}
+
+void rec_player_apply_refresh(RecPlayer *p, const char *primary_url, const char *audio_url, const char *user_agent)
+{
+    if (!p)
+        return;
+    p->refresh_in_flight = false;
+    p->last_v_retry_log = 0;
+    p->last_a_retry_log = 0;
+    if (p->v_sb && primary_url && primary_url[0])
+        stream_buf_set_url(p->v_sb, primary_url, user_agent);
+    if (p->a_sb && audio_url && audio_url[0])
+        stream_buf_set_url(p->a_sb, audio_url, user_agent);
+    dbg_log("403", "Hot-swapped fresh VISIONOS 1.00 URLs seamlessly (pos=%lu ms)",
+            (unsigned long)rec_player_position_ms(p));
+}
+
+void rec_player_fail_refresh(RecPlayer *p, const char *msg)
+{
+    if (!p)
+        return;
+    p->refresh_in_flight = false;
+    if (p->v_sb && stream_buf_needs_refresh(p->v_sb))
+        stream_buf_fail(p->v_sb, msg);
+    if (p->a_sb && stream_buf_needs_refresh(p->a_sb))
+        stream_buf_fail(p->a_sb, msg);
+    set_error(p, (msg && msg[0]) ? msg : "Stream refresh failed.");
 }
 
 void rec_player_note_net_us(RecPlayer *p, uint32_t us)

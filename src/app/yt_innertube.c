@@ -1559,6 +1559,23 @@ bool yt_client_resolve(YtClient *yt, const char *video_id, bool prefer_muxed_360
     return true;
 }
 
+bool yt_client_resolve_visionos(YtClient *yt, const char *video_id, YtPlayerDoneFn cb, void *ctx)
+{
+    if (!yt || !yt->net || !video_id || strlen(video_id) != 11)
+        return false;
+    yt_client_cancel(yt);
+    yt->player_cb = cb;
+    yt->cb_ctx = ctx;
+    snprintf(yt->req_vid, sizeof yt->req_vid, "%s", video_id);
+    yt->visitor_data[0] = 0; /* force fresh visitorData + fresh CDN edge URL */
+    dbg_log("YT", "Refresh %s directly via VISIONOS 1.00", video_id);
+    if (!start_player_visionos(yt, video_id, false)) {
+        yt_client_cancel(yt);
+        return false;
+    }
+    return true;
+}
+
 bool yt_client_resolve_producer(YtClient *yt, const char *video_id, YtPlayerDoneFn cb, void *ctx)
 {
     if (!yt || !yt->net || !video_id || strlen(video_id) != 11)

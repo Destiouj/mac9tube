@@ -1384,6 +1384,30 @@ static bool info_win_handle_event(const EventRecord *ev)
 
 /* ---- Debug Menu & 403 Seek Recovery Helpers ---- */
 
+static void on_visionos_refresh_done(void *ctx, YtMediaInfo *info)
+{
+    (void)ctx;
+    if (!info->ok) {
+        dbg_log("403", "VISIONOS 1.00 refresh failed: %s", info->error[0] ? info->error : "unknown");
+        rec_player_fail_refresh(g_app.rec, info->error[0] ? info->error : "Could not refresh VISIONOS stream.");
+        yt_media_info_free(info);
+        return;
+    }
+
+    const YtVideoFmt *vf = g_app.now_meta.want_video ? yt_media_pick_video(info, g_app.prefs.video_res) : NULL;
+    const char *vid_url = vf ? vf->url : info->video_url;
+    const char *aud_url = (g_app.now_meta.is_opus && info->opus_url && info->opus_url[0]) ? info->opus_url
+                                                                                          : info->audio_url;
+    if (g_app.now_meta.want_video && vid_url && vid_url[0])
+        rec_player_apply_refresh(g_app.rec, vid_url, aud_url, info->stream_ua);
+    else if (!g_app.now_meta.want_video && aud_url && aud_url[0])
+        rec_player_apply_refresh(g_app.rec, aud_url, NULL, info->stream_ua);
+    else
+        rec_player_fail_refresh(g_app.rec, "Refreshed VISIONOS response missing matching stream.");
+
+    yt_media_info_free(info);
+}
+
 static void retry_stream_via_producer(uint32_t resume_ms, const char *reason)
 {
     if (!g_app.yt || !g_app.now_vid[0])
@@ -2126,12 +2150,15 @@ int main(void)
             rec_player_idle(g_app.rec);
             uint32_t resume_ms = 0;
             if (rec_player_consume_403(g_app.rec, &resume_ms)) {
-                if (g_app.now_vid[0] && !g_app.now_403_fallback) {
+                if (g_app.now_vid[0] && g_app.prefs.use_recordilla && g_app.prefs.low_bw_audio) {
+                    /* Stay on VISIONOS 1.00 + Opus: refresh CDN URLs in-place without dropping fullscreen! */
+                    if (!yt_client_resolve_visionos(g_app.yt, g_app.now_vid, on_visionos_refresh_done, NULL))
+                        rec_player_fail_refresh(g_app.rec, "Could not start VISIONOS URL refresh.");
+                } else if (g_app.now_vid[0] && !g_app.now_403_fallback) {
                     g_app.now_403_fallback = true;
                     retry_stream_via_producer(resume_ms, "HTTP 403 on stream/seek");
                 } else {
-                    dbg_log("403", "HTTP 403 persisted after IOS_PRODUCER fallback at %lu ms",
-                            (unsigned long)resume_ms);
+                    rec_player_fail_refresh(g_app.rec, "HTTP 403 on stream.");
                 }
             } else if (rec_player_consume_finished(g_app.rec) && g_app.prefs.auto_next && g_app.playing_idx >= 0 &&
                        g_app.playing_idx + 1 < g_app.results.count) {
