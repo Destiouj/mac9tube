@@ -1992,6 +1992,10 @@ static void init_network(void)
 
     g_app.proxy = local_proxy_new(g_app.ot, g_app.net);
     g_app.dbg_http = debug_http_new(g_app.ot, dbg_build_summary_header);
+#ifdef MAC9TUBE_DEBUG
+    if (g_app.dbg_http)
+        debug_http_start(g_app.dbg_http, 8099);
+#endif
     g_app.yt = yt_client_new(g_app.net);
     g_app.thumbs = thumb_cache_new(g_app.net, on_thumb_ready);
 }
@@ -2009,7 +2013,12 @@ int main(void)
 
     au_set_oom_handler(on_oom);
     dbg_init();
+#ifdef MAC9TUBE_DEBUG
+    dbg_set_verbose(true);
+    dbg_log("APP", "Mac9Tube %s started (DEBUG build: verbose + HTTP logs :8099)", MAC9TUBE_VERSION);
+#else
     dbg_log("APP", "Mac9Tube %s started", MAC9TUBE_VERSION);
+#endif
 
     Handle mbar = GetNewMBar(128);
     if (mbar) {
@@ -2035,10 +2044,23 @@ int main(void)
     updater_init(g_app.net, &g_app.running, g_app.prefs.check_updates, set_banner);
     if (g_app.yt)
         yt_client_prefetch_visitor(g_app.yt);
-    if (!g_app.prefs.use_recordilla && !qt_stream_available())
+    if (!g_app.prefs.use_recordilla && !qt_stream_available()) {
         set_banner("QuickTime 6 not found.");
-    else if (!g_app.banner_msg[0])
+    } else if (!g_app.banner_msg[0]) {
+#ifdef MAC9TUBE_DEBUG
+        if (g_app.dbg_http && debug_http_is_running(g_app.dbg_http)) {
+            char url[96];
+            debug_http_url(g_app.dbg_http, url, sizeof url);
+            char bmsg[140];
+            snprintf(bmsg, sizeof bmsg, "DEBUG — Live logs: %s (and /live)", url);
+            set_banner(bmsg);
+        } else {
+            set_banner("Ready (DEBUG).");
+        }
+#else
         set_banner("Ready.");
+#endif
+    }
     sync_menus();
 
     g_app.running = true;
