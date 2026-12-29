@@ -70,6 +70,7 @@ if(AURA_MACOS9)
     add_application(Mac9Tube
         src/app/main.c
         src/app/debug_log.c
+        src/app/debug_http.c
         src/app/prefs.c
         src/app/local_proxy_parse.c
         src/app/local_proxy.c

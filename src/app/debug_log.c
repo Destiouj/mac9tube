@@ -169,6 +169,23 @@ static void build_report_buf(AuBuf *out, const char *extra_header)
     }
 }
 
+void dbg_format_report_lf(AuBuf *out, const char *extra_header)
+{
+    au_buf_init(out);
+    if (extra_header && extra_header[0]) {
+        for (const char *p = extra_header; *p; p++)
+            au_buf_putc(out, (*p == '\r') ? '\n' : *p);
+        if (out->len > 0 && out->data[out->len - 1] != '\n')
+            au_buf_putc(out, '\n');
+        au_buf_puts(out, "--- Debug Log ---\n");
+    }
+    for (int i = 0; i < g_dbg.count; i++) {
+        int slot = (g_dbg.head + i) % kDbgMaxLines;
+        au_buf_puts(out, g_dbg.lines[slot]);
+        au_buf_putc(out, '\n');
+    }
+}
+
 bool dbg_copy_to_clipboard(const char *extra_header)
 {
     AuBuf b;

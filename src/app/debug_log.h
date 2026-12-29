@@ -7,6 +7,7 @@
 
 #ifdef MAC9TUBE_MACOS9
 #include <Multiverse.h>
+#include "core/core.h"
 
 void dbg_init(void);
 void dbg_log(const char *cat, const char *fmt, ...);
@@ -14,6 +15,9 @@ void dbg_clear(void);
 bool dbg_verbose(void);
 void dbg_set_verbose(bool on);
 int dbg_line_count(void);
+
+/* Formats optional header + full log ring buffer with LF (\n) line endings for HTTP serving. */
+void dbg_format_report_lf(AuBuf *out, const char *extra_header);
 
 /* Copies optional header + full log ring buffer to the Mac OS 9 Clipboard ('TEXT'). */
 bool dbg_copy_to_clipboard(const char *extra_header);

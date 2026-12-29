@@ -111,6 +111,7 @@ resource 'MENU' (133) {
 	{
 		"Show Debug Log...", noIcon, "D", noMark, plain;
 		"Verbose Logging", noIcon, noKey, noMark, plain;
+		"Live HTTP Logs (Port 8099)", noIcon, noKey, noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Network & Memory Snapshot", noIcon, noKey, noMark, plain;
 		"Stream & Player State", noIcon, noKey, noMark, plain;

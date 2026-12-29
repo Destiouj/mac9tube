@@ -14,6 +14,7 @@
 #include "platform/macos9/entropy.h"
 #include "platform/macos9/net_ot.h"
 
+#include "debug_http.h"
 #include "debug_log.h"
 #include "local_proxy.h"
 #include "prefs.h"
@@ -88,21 +89,22 @@ enum {
 
     kDbgShowLog = 1,
     kDbgVerbose = 2,
-    kDbgNetMem = 4,
-    kDbgStreamState = 5,
-    kDbgTraceHdrs = 6,
-    kDbgNoAltiVec = 7,
-    kDbgClientAuto = 9,
-    kDbgClientProd = 10,
-    kDbgClientIosOpus = 11,
-    kDbgClientAndroid = 12,
-    kDbgRetryProd = 14,
-    kDbgCloseIdle = 15,
-    kDbgClearDns = 16,
-    kDbgClearThumbs = 17,
-    kDbgCopyReport = 19,
-    kDbgSaveLog = 20,
-    kDbgClearLog = 21
+    kDbgHttpServer = 3,
+    kDbgNetMem = 5,
+    kDbgStreamState = 6,
+    kDbgTraceHdrs = 7,
+    kDbgNoAltiVec = 8,
+    kDbgClientAuto = 10,
+    kDbgClientProd = 11,
+    kDbgClientIosOpus = 12,
+    kDbgClientAndroid = 13,
+    kDbgRetryProd = 15,
+    kDbgCloseIdle = 16,
+    kDbgClearDns = 17,
+    kDbgClearThumbs = 18,
+    kDbgCopyReport = 20,
+    kDbgSaveLog = 21,
+    kDbgClearLog = 22
 };
 
 typedef struct NowStreamMeta {
@@ -133,6 +135,7 @@ typedef struct App {
     AuNet *net;
     AuRootStore *roots;
     LocalProxy *proxy;
+    DebugHttp *dbg_http;
     YtClient *yt;
     ThumbCache *thumbs;
 
@@ -291,6 +294,7 @@ static void sync_menus(void)
     if (dm) {
         CheckItem(dm, kDbgShowLog, dbg_win_is_open());
         CheckItem(dm, kDbgVerbose, dbg_verbose());
+        CheckItem(dm, kDbgHttpServer, debug_http_is_running(g_app.dbg_http));
         CheckItem(dm, kDbgTraceHdrs, g_app.net && au_net_trace_headers(g_app.net));
         CheckItem(dm, kDbgNoAltiVec, vid_dec_get_force_scalar());
         YtForceClient fc = yt_client_get_force(g_app.yt);
@@ -1645,6 +1649,23 @@ static void handle_menu(long choice)
             dbg_set_verbose(!dbg_verbose());
             dbg_log("APP", "Verbose logging: %s", dbg_verbose() ? "ON" : "OFF");
             break;
+        case kDbgHttpServer:
+            if (g_app.dbg_http) {
+                if (debug_http_is_running(g_app.dbg_http)) {
+                    debug_http_stop(g_app.dbg_http);
+                    dbg_log("HTTP", "Live log server stopped");
+                    set_banner("Live HTTP log server stopped.");
+                } else if (debug_http_start(g_app.dbg_http, 8099)) {
+                    char url[96];
+                    debug_http_url(g_app.dbg_http, url, sizeof url);
+                    char bmsg[140];
+                    snprintf(bmsg, sizeof bmsg, "Live HTTP logs: %s (and /live)", url);
+                    set_banner(bmsg);
+                } else {
+                    set_banner("Could not start live HTTP log server.");
+                }
+            }
+            break;
         case kDbgNetMem:
             dbg_dump_net_mem();
             dbg_win_open(dbg_format_stats_bar, dbg_do_copy_report, dbg_do_save_report);
@@ -1970,6 +1991,7 @@ static void init_network(void)
         snprintf(g_app.banner_msg, sizeof g_app.banner_msg, "Root store warning: %s", rerr);
 
     g_app.proxy = local_proxy_new(g_app.ot, g_app.net);
+    g_app.dbg_http = debug_http_new(g_app.ot, dbg_build_summary_header);
     g_app.yt = yt_client_new(g_app.net);
     g_app.thumbs = thumb_cache_new(g_app.net, on_thumb_ready);
 }
@@ -2038,7 +2060,8 @@ int main(void)
         bool thumbs_busy = g_app.prefs.grid_view && thumb_cache_busy(g_app.thumbs);
         bool urgent_net = dl || prebuf || yt_client_busy(g_app.yt) || updater_busy() || proxy_miss || rec_need_net;
         bool hot = urgent_net || playing || rec_busy || local_proxy_busy(g_app.proxy) ||
-                   (thumbs_busy && !vid_active) || (g_app.net && au_net_active(g_app.net) > 0);
+                   debug_http_busy(g_app.dbg_http) || (thumbs_busy && !vid_active) ||
+                   (g_app.net && au_net_active(g_app.net) > 0);
         EventRecord ev;
         if (WaitNextEvent(everyEvent, &ev, (urgent_net || playing) ? 0L : (hot ? 1L : 8L), NULL)) {
             if (g_app.entropy)
@@ -2109,6 +2132,8 @@ int main(void)
          * defer non-urgent background work so H.264 + audio get maximum CPU. */
         if (g_app.proxy && local_proxy_busy(g_app.proxy))
             local_proxy_idle(g_app.proxy);
+        if (g_app.dbg_http && debug_http_is_running(g_app.dbg_http))
+            debug_http_idle(g_app.dbg_http);
 
         unsigned long now = TickCount();
         if (g_app.entropy && (!vid_active || (now - last_ent_tick) >= 60UL)) {
@@ -2165,6 +2190,7 @@ int main(void)
     qt_stream_free(g_app.qt);
     thumb_cache_free(g_app.thumbs);
     yt_client_free(g_app.yt);
+    debug_http_free(g_app.dbg_http);
     local_proxy_free(g_app.proxy);
     if (g_app.net)
         au_net_free(g_app.net);
