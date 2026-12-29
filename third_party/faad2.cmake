@@ -51,4 +51,8 @@ target_compile_definitions(rec_faad2 PRIVATE
     PACKAGE_VERSION="2.11"
     FAAD2_VERSION="2.11"
 )
-target_compile_options(rec_faad2 PRIVATE -O2 -w)
+if(AURA_MACOS9)
+    target_compile_options(rec_faad2 PRIVATE -O3 -mtune=750 -w)
+else()
+    target_compile_options(rec_faad2 PRIVATE -O2 -w)
+endif()

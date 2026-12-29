@@ -18,4 +18,8 @@ target_include_directories(rec_opus PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/opus/src
 )
 target_compile_definitions(rec_opus PRIVATE HAVE_CONFIG_H=1)
-target_compile_options(rec_opus PRIVATE -O2 -Wno-sign-compare -Wno-unused-function -Wno-unused-but-set-variable)
+if(AURA_MACOS9)
+    target_compile_options(rec_opus PRIVATE -O3 -mtune=750 -Wno-sign-compare -Wno-unused-function -Wno-unused-but-set-variable)
+else()
+    target_compile_options(rec_opus PRIVATE -O2 -Wno-sign-compare -Wno-unused-function -Wno-unused-but-set-variable)
+endif()

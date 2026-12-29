@@ -1741,10 +1741,10 @@ static void step_playing(RecPlayer *p)
             int32_t late = (int32_t)now_ms - (int32_t)feed_ms;
             if (is_g3) {
                 /* G3: keep deblocking off (skip_loop=2); generous hysteresis so 360p30 holds
-                 * smooth 30 fps without premature B-frame drops at 150-180 ms. */
-                if (late > 220)
+                 * smooth 30 fps without premature B-frame drops on brief motion spikes. */
+                if (late > 240)
                     p->g3_skip_b = true;
-                else if (late < 60)
+                else if (late < 100)
                     p->g3_skip_b = false;
                 vid_dec_set_skip(p->vdec, 2, p->g3_skip_b ? 1 : 0);
             } else {

@@ -35,6 +35,8 @@ include(third_party/opus.cmake)
 target_link_libraries(aura_engine PUBLIC rec_faad2 rec_h264bsd rec_opus)
 if(AURA_MACOS9)
     target_compile_definitions(aura_engine PUBLIC RECORDILLA_MACOS9=1)
+    set_source_files_properties(${CMAKE_SOURCE_DIR}/src/media/vid_blit.c PROPERTIES
+        COMPILE_OPTIONS "-O3;-funroll-loops;-mtune=750")
 endif()
 
 if(AURA_MACOS9)

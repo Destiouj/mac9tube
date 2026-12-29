@@ -283,10 +283,69 @@ void vid_blit_uyvy(const VidFrame *f, uint8_t *dst, int dst_stride_bytes, bool y
                     const uint32_t *wy1 = (const uint32_t *)py1;
                     int quads = pairs >> 1;
                     bool dcbz_ok = ((((uintptr_t)dw0 | (uintptr_t)dw1) & 31u) == 0);
+                    bool uv_word_ok = ((((uintptr_t)up | (uintptr_t)vp) & 3u) == 0);
                     int q = 0;
-                    /* 16-pixel (32-byte cache line) unrolled PPC G3/G4 loop with dcbz to avoid
-                     * SDRAM read-for-ownership on write-allocate L1/L2 cache (~2x faster UYVY pack). */
-                    if (dcbz_ok) {
+                    /* 16-pixel (32-byte cache line) unrolled PPC G3/G4 loop with dcbz + dcbt +
+                     * 32-bit U/V word loads to eliminate write-allocate misses & cut chroma loads 4x. */
+                    if (dcbz_ok && uv_word_ok) {
+                        const uint32_t *wu = (const uint32_t *)up;
+                        const uint32_t *wv = (const uint32_t *)vp;
+                        int lines32 = quads >> 2;
+                        for (int cl = 0; cl < lines32; cl++) {
+                            uint32_t *o0 = dw0 + px;
+                            uint32_t *o1 = dw1 + px;
+#if defined(__powerpc__) || defined(__ppc__)
+                            __asm__ __volatile__("dcbz 0, %0" : : "r"(o0) : "memory");
+                            __asm__ __volatile__("dcbz 0, %0" : : "r"(o1) : "memory");
+                            if (cl + 1 < lines32) {
+                                __asm__ __volatile__("dcbt 0, %0" : : "r"(wy0 + q + 4));
+                                __asm__ __volatile__("dcbt 0, %0" : : "r"(wy1 + q + 4));
+                            }
+#endif
+                            /* Half 0: pixels 0..7 (4 chroma pairs from 1 word of U and 1 word of V) */
+                            uint32_t u4 = wu[cl * 2];
+                            uint32_t v4 = wv[cl * 2];
+                            uint32_t uv0 = (u4 & 0xFF000000u) | ((v4 >> 16) & 0x0000FF00u);
+                            uint32_t uv1 = ((u4 << 8) & 0xFF000000u) | ((v4 >> 8) & 0x0000FF00u);
+                            uint32_t uv2 = ((u4 << 16) & 0xFF000000u) | (v4 & 0x0000FF00u);
+                            uint32_t uv3 = (u4 << 24) | ((v4 << 8) & 0x0000FF00u);
+                            uint32_t ya0 = wy0[q];
+                            uint32_t ya1 = wy0[q + 1];
+                            uint32_t yb0 = wy1[q];
+                            uint32_t yb1 = wy1[q + 1];
+                            o0[0] = uv0 | ((ya0 >> 8) & 0x00FF0000u) | ((ya0 >> 16) & 0x000000FFu);
+                            o0[1] = uv1 | ((ya0 << 8) & 0x00FF0000u) | (ya0 & 0x000000FFu);
+                            o0[2] = uv2 | ((ya1 >> 8) & 0x00FF0000u) | ((ya1 >> 16) & 0x000000FFu);
+                            o0[3] = uv3 | ((ya1 << 8) & 0x00FF0000u) | (ya1 & 0x000000FFu);
+                            o1[0] = uv0 | ((yb0 >> 8) & 0x00FF0000u) | ((yb0 >> 16) & 0x000000FFu);
+                            o1[1] = uv1 | ((yb0 << 8) & 0x00FF0000u) | (yb0 & 0x000000FFu);
+                            o1[2] = uv2 | ((yb1 >> 8) & 0x00FF0000u) | ((yb1 >> 16) & 0x000000FFu);
+                            o1[3] = uv3 | ((yb1 << 8) & 0x00FF0000u) | (yb1 & 0x000000FFu);
+
+                            /* Half 1: pixels 8..15 */
+                            u4 = wu[cl * 2 + 1];
+                            v4 = wv[cl * 2 + 1];
+                            uv0 = (u4 & 0xFF000000u) | ((v4 >> 16) & 0x0000FF00u);
+                            uv1 = ((u4 << 8) & 0xFF000000u) | ((v4 >> 8) & 0x0000FF00u);
+                            uv2 = ((u4 << 16) & 0xFF000000u) | (v4 & 0x0000FF00u);
+                            uv3 = (u4 << 24) | ((v4 << 8) & 0x0000FF00u);
+                            ya0 = wy0[q + 2];
+                            ya1 = wy0[q + 3];
+                            yb0 = wy1[q + 2];
+                            yb1 = wy1[q + 3];
+                            o0[4] = uv0 | ((ya0 >> 8) & 0x00FF0000u) | ((ya0 >> 16) & 0x000000FFu);
+                            o0[5] = uv1 | ((ya0 << 8) & 0x00FF0000u) | (ya0 & 0x000000FFu);
+                            o0[6] = uv2 | ((ya1 >> 8) & 0x00FF0000u) | ((ya1 >> 16) & 0x000000FFu);
+                            o0[7] = uv3 | ((ya1 << 8) & 0x00FF0000u) | (ya1 & 0x000000FFu);
+                            o1[4] = uv0 | ((yb0 >> 8) & 0x00FF0000u) | ((yb0 >> 16) & 0x000000FFu);
+                            o1[5] = uv1 | ((yb0 << 8) & 0x00FF0000u) | (yb0 & 0x000000FFu);
+                            o1[6] = uv2 | ((yb1 >> 8) & 0x00FF0000u) | ((yb1 >> 16) & 0x000000FFu);
+                            o1[7] = uv3 | ((yb1 << 8) & 0x00FF0000u) | (yb1 & 0x000000FFu);
+
+                            q += 4;
+                            px += 8;
+                        }
+                    } else if (dcbz_ok) {
                         int lines32 = quads >> 2;
                         for (int cl = 0; cl < lines32; cl++) {
                             uint32_t *o0 = dw0 + px;
