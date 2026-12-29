@@ -8,7 +8,9 @@
 #include <string.h>
 
 enum {
-    kFetchChunk = 384u * 1024u, /* 384 KB Keep-Alive chunks */
+    kFetchChunk = 512u * 1024u,    /* 512 KB video Keep-Alive chunks */
+    kAudFetchChunk = 1536u * 1024u, /* 1.5 MB single-shot fetch for audio windows */
+    kRetrySmallChunk = 128u * 1024u,
     kMinRefillRoom = 65536u,
     kMaxNetRetries = 8
 };
@@ -179,7 +181,9 @@ static void start_net_fetch(StreamBuf *sb)
     size_t room = sb->cap - sb->win_len;
     if (room < kMinRefillRoom)
         return;
-    uint64_t want = kFetchChunk;
+    uint64_t want = (sb->cap <= kAudFetchChunk) ? kAudFetchChunk : kFetchChunk;
+    if (sb->retries >= 3 && want > kRetrySmallChunk)
+        want = kRetrySmallChunk;
     if (want > room)
         want = room;
     uint64_t end = start + want - 1u;
@@ -507,6 +511,7 @@ bool stream_buf_eof(const StreamBuf *sb, uint64_t offset)
 bool stream_buf_has_error(const StreamBuf *sb) { return sb && sb->has_err; }
 const char *stream_buf_error(const StreamBuf *sb) { return sb ? sb->err_msg : ""; }
 int stream_buf_http_status(const StreamBuf *sb) { return sb ? sb->last_http_status : 0; }
+int stream_buf_retry_count(const StreamBuf *sb) { return sb ? sb->retries : 0; }
 uint64_t stream_buf_win_start(const StreamBuf *sb) { return sb ? sb->win_start : 0; }
 size_t stream_buf_win_len(const StreamBuf *sb) { return sb ? sb->win_len : 0; }
 size_t stream_buf_win_cap(const StreamBuf *sb) { return sb ? sb->cap : 0; }

@@ -57,6 +57,7 @@ bool stream_buf_eof(const StreamBuf *sb, uint64_t offset);
 bool stream_buf_has_error(const StreamBuf *sb);
 const char *stream_buf_error(const StreamBuf *sb);
 int stream_buf_http_status(const StreamBuf *sb);
+int stream_buf_retry_count(const StreamBuf *sb);
 uint64_t stream_buf_win_start(const StreamBuf *sb);
 size_t stream_buf_win_len(const StreamBuf *sb);
 size_t stream_buf_win_cap(const StreamBuf *sb);

@@ -501,6 +501,8 @@ struct RecPlayer {
     bool icm_have_frame;
     bool icm_failed;
     int no_out_frames;
+    int last_v_retry_log;
+    int last_a_retry_log;
 
     /* Transport bar hit rects (window-local to active window) */
     Rect r_bar;
@@ -1438,6 +1440,24 @@ static void step_probe_dash(RecPlayer *p)
         handle_sb_error(p, "audio", p->a_sb);
         return;
     }
+    if (p->v_sb) {
+        int vr = stream_buf_retry_count(p->v_sb);
+        if (vr != p->last_v_retry_log) {
+            p->last_v_retry_log = vr;
+            if (vr > 0)
+                dbg_log("NET", "video retry #%d (http=%d range=%lu-%lu)", vr, stream_buf_http_status(p->v_sb),
+                        (unsigned long)stream_buf_fetch_start(p->v_sb), (unsigned long)stream_buf_fetch_end(p->v_sb));
+        }
+    }
+    if (p->a_sb) {
+        int ar = stream_buf_retry_count(p->a_sb);
+        if (ar != p->last_a_retry_log) {
+            p->last_a_retry_log = ar;
+            if (ar > 0)
+                dbg_log("NET", "audio retry #%d (http=%d range=%lu-%lu)", ar, stream_buf_http_status(p->a_sb),
+                        (unsigned long)stream_buf_fetch_start(p->a_sb), (unsigned long)stream_buf_fetch_end(p->a_sb));
+        }
+    }
     if (p->v_sb && stream_buf_has_error(p->v_sb)) {
         handle_sb_error(p, "video", p->v_sb);
         return;
@@ -1535,6 +1555,24 @@ static void step_playing(RecPlayer *p)
     if (p->a_sb && stream_buf_has_error(p->a_sb)) {
         handle_sb_error(p, "audio", p->a_sb);
         return;
+    }
+    if (p->v_sb) {
+        int vr = stream_buf_retry_count(p->v_sb);
+        if (vr != p->last_v_retry_log) {
+            p->last_v_retry_log = vr;
+            if (vr > 0)
+                dbg_log("NET", "video retry #%d (http=%d range=%lu-%lu)", vr, stream_buf_http_status(p->v_sb),
+                        (unsigned long)stream_buf_fetch_start(p->v_sb), (unsigned long)stream_buf_fetch_end(p->v_sb));
+        }
+    }
+    if (p->a_sb) {
+        int ar = stream_buf_retry_count(p->a_sb);
+        if (ar != p->last_a_retry_log) {
+            p->last_a_retry_log = ar;
+            if (ar > 0)
+                dbg_log("NET", "audio retry #%d (http=%d range=%lu-%lu)", ar, stream_buf_http_status(p->a_sb),
+                        (unsigned long)stream_buf_fetch_start(p->a_sb), (unsigned long)stream_buf_fetch_end(p->a_sb));
+        }
     }
 
     if (p->amac)
