@@ -500,6 +500,7 @@ struct RecPlayer {
     bool icm_is_yuv2;
     bool icm_have_frame;
     bool icm_failed;
+    int no_out_frames;
 
     /* Transport bar hit rects (window-local to active window) */
     Rect r_bar;
@@ -771,6 +772,10 @@ static bool blit_icm_frame(RecPlayer *p)
     OSErr err = g_icm_api.DecompressSequenceFrameS(p->icm_seq, (Ptr)p->icm_buf, (long)p->icm_buf_size, 0, &out_flags,
                                                    NULL);
     SetPort(saved);
+    if (err == -8976) {
+        /* codecNothingToBlitErr: benign non-fatal status (e.g. empty updateEvt visRgn). */
+        return true;
+    }
     if (err != noErr) {
         dbg_log("ICM", "Frame blit failed (err=%d) -> fallback to CopyBits", (int)err);
         free_icm(p);
@@ -1666,7 +1671,7 @@ static void step_playing(RecPlayer *p)
                     vid_dec_set_skip(p->vdec, 0, 0);
             }
 
-            if (late > 300) {
+            if (late > 600) {
                 /* On fragmented DASH, jump straight to a newer sidx segment if one already started */
                 if (p->v_demux.fragmented && p->v_demux.sidx_count > 1) {
                     int target_seg = mp4_demux_find_sidx_at_ms(&p->v_demux, now_ms);
@@ -1674,7 +1679,9 @@ static void step_playing(RecPlayer *p)
                         p->v_seg = target_seg;
                         p->v_idx = 0;
                         p->v_moof_ready = false;
+                        p->g3_skip_b = false;
                         vid_dec_reset(p->vdec);
+                        vid_dec_set_skip(p->vdec, is_g3 ? 2 : 0, 0);
                         stream_buf_seek(p->v_sb, p->v_demux.sidx_segs[target_seg].offset);
                         break;
                     }
@@ -1690,7 +1697,9 @@ static void step_playing(RecPlayer *p)
                 if (best_kf > p->v_idx) {
                     p->v_idx = best_kf;
                     s = &p->v_demux.video.samples[p->v_idx];
+                    p->g3_skip_b = false;
                     vid_dec_reset(p->vdec);
+                    vid_dec_set_skip(p->vdec, is_g3 ? 2 : 0, 0);
                 }
             }
 
@@ -1705,6 +1714,15 @@ static void step_playing(RecPlayer *p)
             int rc = vid_dec_decode(p->vdec, ptr, s->size, &frame);
             p->perf_dec_us += (uint32_t)(au_mac_clock_us() - dt0);
             p->perf_dec_calls++;
+            if (rc == 1) {
+                p->no_out_frames = 0;
+            } else if (++p->no_out_frames == 30) {
+                dbg_log("VID", "No output for 30 frames (rc=%d skip_b=%d idx=%lu/%lu)", rc, p->g3_skip_b ? 1 : 0,
+                        (unsigned long)p->v_idx, (unsigned long)p->v_demux.video.sample_count);
+                p->g3_skip_b = false;
+                vid_dec_set_skip(p->vdec, is_g3 ? 2 : 0, 0);
+                p->no_out_frames = 0;
+            }
             if (late > p->perf_max_late_ms)
                 p->perf_max_late_ms = late;
             p->v_idx++;

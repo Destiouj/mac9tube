@@ -274,31 +274,41 @@ void vid_blit_uyvy(const VidFrame *f, uint8_t *dst, int dst_stride_bytes, bool y
             uint32_t *dw1 = (uint32_t *)d1;
             if (!yuv2_mode) {
                 /* '2vuy': Cb Y0 Cr Y1 */
+                const uint8_t *py0 = y0;
+                const uint8_t *py1 = y1;
                 for (int px = 0; px < pairs; px++) {
                     uint32_t u = up[px];
                     uint32_t v = vp[px];
-                    int x = px << 1;
 #if defined(__BIG_ENDIAN__) || defined(__powerpc__) || defined(__ppc__)
-                    dw0[px] = (u << 24) | ((uint32_t)y0[x] << 16) | (v << 8) | (uint32_t)y0[x + 1];
-                    dw1[px] = (u << 24) | ((uint32_t)y1[x] << 16) | (v << 8) | (uint32_t)y1[x + 1];
+                    uint32_t uv = (u << 24) | (v << 8);
+                    dw0[px] = uv | ((uint32_t)py0[0] << 16) | (uint32_t)py0[1];
+                    dw1[px] = uv | ((uint32_t)py1[0] << 16) | (uint32_t)py1[1];
 #else
-                    dw0[px] = u | ((uint32_t)y0[x] << 8) | (v << 16) | ((uint32_t)y0[x + 1] << 24);
-                    dw1[px] = u | ((uint32_t)y1[x] << 8) | (v << 16) | ((uint32_t)y1[x + 1] << 24);
+                    uint32_t uv = u | (v << 16);
+                    dw0[px] = uv | ((uint32_t)py0[0] << 8) | ((uint32_t)py0[1] << 24);
+                    dw1[px] = uv | ((uint32_t)py1[0] << 8) | ((uint32_t)py1[1] << 24);
 #endif
+                    py0 += 2;
+                    py1 += 2;
                 }
             } else {
                 /* 'yuv2': Y0 (Cb^0x80) Y1 (Cr^0x80) */
+                const uint8_t *py0 = y0;
+                const uint8_t *py1 = y1;
                 for (int px = 0; px < pairs; px++) {
                     uint32_t u = (uint32_t)up[px] ^ 0x80u;
                     uint32_t v = (uint32_t)vp[px] ^ 0x80u;
-                    int x = px << 1;
 #if defined(__BIG_ENDIAN__) || defined(__powerpc__) || defined(__ppc__)
-                    dw0[px] = ((uint32_t)y0[x] << 24) | (u << 16) | ((uint32_t)y0[x + 1] << 8) | v;
-                    dw1[px] = ((uint32_t)y1[x] << 24) | (u << 16) | ((uint32_t)y1[x + 1] << 8) | v;
+                    uint32_t uv = (u << 16) | v;
+                    dw0[px] = uv | ((uint32_t)py0[0] << 24) | ((uint32_t)py0[1] << 8);
+                    dw1[px] = uv | ((uint32_t)py1[0] << 24) | ((uint32_t)py1[1] << 8);
 #else
-                    dw0[px] = (uint32_t)y0[x] | (u << 8) | ((uint32_t)y0[x + 1] << 16) | (v << 24);
-                    dw1[px] = (uint32_t)y1[x] | (u << 8) | ((uint32_t)y1[x + 1] << 16) | (v << 24);
+                    uint32_t uv = (u << 8) | (v << 24);
+                    dw0[px] = uv | (uint32_t)py0[0] | ((uint32_t)py0[1] << 16);
+                    dw1[px] = uv | (uint32_t)py1[0] | ((uint32_t)py1[1] << 16);
 #endif
+                    py0 += 2;
+                    py1 += 2;
                 }
             }
         } else {
