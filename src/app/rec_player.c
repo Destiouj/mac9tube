@@ -384,8 +384,8 @@ static bool icm_bind(void)
 enum {
     kPlainDBoxProc = 2,
     kCtrlBarH = 28,
-    kVidWinCap = 2048u * 1024u, /* 2 MB RAM window for video / muxed */
-    kAudWinCap = 512u * 1024u,  /* 512 KB RAM window for audio */
+    kVidWinCap = 3072u * 1024u, /* 3 MB TempMem window for video / muxed */
+    kAudWinCap = 1536u * 1024u, /* 1.5 MB TempMem window for audio (fits full short/med Opus tracks) */
     kDashProbeBytes = 32u * 1024u,
     kProgProbeBytes = 128u * 1024u,
     kMaxMoovBytes = 6u * 1024u * 1024u
@@ -1656,10 +1656,11 @@ static void step_playing(RecPlayer *p)
             /* Adaptive G3/slow-CPU frame-sync rescue */
             int32_t late = (int32_t)now_ms - (int32_t)feed_ms;
             if (is_g3) {
-                /* G3: keep deblocking off (skip_loop=2); hysteresis B-frame drop so decode never yo-yos */
-                if (late > 80)
+                /* G3: keep deblocking off (skip_loop=2); generous hysteresis so normal TLS refill
+                 * blips (80-110 ms) never trigger needless B-frame drops. */
+                if (late > 140)
                     p->g3_skip_b = true;
-                else if (late < 15)
+                else if (late < 40)
                     p->g3_skip_b = false;
                 vid_dec_set_skip(p->vdec, 2, p->g3_skip_b ? 1 : 0);
             } else {

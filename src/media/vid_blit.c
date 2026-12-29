@@ -273,10 +273,37 @@ void vid_blit_uyvy(const VidFrame *f, uint8_t *dst, int dst_stride_bytes, bool y
             uint32_t *dw0 = (uint32_t *)d0;
             uint32_t *dw1 = (uint32_t *)d1;
             if (!yuv2_mode) {
-                /* '2vuy': Cb Y0 Cr Y1 */
+                /* '2vuy': Cb Y0 Cr Y1 — 4-pixel word-load unrolled path when Y rows are 4-byte aligned */
                 const uint8_t *py0 = y0;
                 const uint8_t *py1 = y1;
-                for (int px = 0; px < pairs; px++) {
+                int px = 0;
+#if defined(__BIG_ENDIAN__) || defined(__powerpc__) || defined(__ppc__)
+                if ((((uintptr_t)py0 | (uintptr_t)py1) & 3u) == 0) {
+                    const uint32_t *wy0 = (const uint32_t *)py0;
+                    const uint32_t *wy1 = (const uint32_t *)py1;
+                    int quads = pairs >> 1;
+                    for (int q = 0; q < quads; q++) {
+                        uint32_t u0 = up[px];
+                        uint32_t v0 = vp[px];
+                        uint32_t u1 = up[px + 1];
+                        uint32_t v1 = vp[px + 1];
+                        uint32_t uv0 = (u0 << 24) | (v0 << 8);
+                        uint32_t uv1 = (u1 << 24) | (v1 << 8);
+
+                        uint32_t y4a = wy0[q];
+                        dw0[px] = uv0 | ((y4a >> 8) & 0x00FF0000u) | ((y4a >> 16) & 0x000000FFu);
+                        dw0[px + 1] = uv1 | ((y4a << 8) & 0x00FF0000u) | (y4a & 0x000000FFu);
+
+                        uint32_t y4b = wy1[q];
+                        dw1[px] = uv0 | ((y4b >> 8) & 0x00FF0000u) | ((y4b >> 16) & 0x000000FFu);
+                        dw1[px + 1] = uv1 | ((y4b << 8) & 0x00FF0000u) | (y4b & 0x000000FFu);
+                        px += 2;
+                    }
+                    py0 += px << 1;
+                    py1 += px << 1;
+                }
+#endif
+                for (; px < pairs; px++) {
                     uint32_t u = up[px];
                     uint32_t v = vp[px];
 #if defined(__BIG_ENDIAN__) || defined(__powerpc__) || defined(__ppc__)

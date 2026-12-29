@@ -403,15 +403,13 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
 
     const YtVideoFmt *vf = g_app.want_video ? yt_media_pick_video(info, g_app.prefs.video_res) : NULL;
     bool use_opus = g_app.prefs.low_bw_audio && g_app.prefs.use_recordilla && info->opus_url && info->opus_url[0];
-    const char *aud_url = use_opus ? info->opus_url
-                                   : ((g_app.prefs.low_bw_audio && info->low_audio_url) ? info->low_audio_url
-                                                                                        : info->audio_url);
-    uint64_t aud_len = use_opus ? info->opus_len
-                                : ((g_app.prefs.low_bw_audio && info->low_audio_url) ? info->low_audio_len
-                                                                                     : info->audio_len);
-    int aud_itag = use_opus ? info->opus_itag
-                            : ((g_app.prefs.low_bw_audio && info->low_audio_url) ? info->low_audio_itag
-                                                                                 : info->audio_itag);
+    /* During video playback, avoid HE-AAC SBR (itag 139: 22-34% G3 CPU!) when falling back
+     * from Opus to AAC; AAC-LC (itag 140) is ~3x lighter on G3 (~8% CPU) and keeps 24fps smooth. */
+    bool use_low_aac = !use_opus && g_app.prefs.low_bw_audio && !g_app.want_video && info->low_audio_url &&
+                       info->low_audio_url[0];
+    const char *aud_url = use_opus ? info->opus_url : (use_low_aac ? info->low_audio_url : info->audio_url);
+    uint64_t aud_len = use_opus ? info->opus_len : (use_low_aac ? info->low_audio_len : info->audio_len);
+    int aud_itag = use_opus ? info->opus_itag : (use_low_aac ? info->low_audio_itag : info->audio_itag);
 
     memset(&g_app.now_meta, 0, sizeof g_app.now_meta);
     g_app.now_meta.valid = true;
@@ -429,7 +427,7 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
     snprintf(g_app.now_meta.vid_label, sizeof g_app.now_meta.vid_label, "%s",
              (vf && vf->label[0]) ? vf->label : (info->video_label[0] ? info->video_label : "MP4"));
     snprintf(g_app.now_meta.aud_label, sizeof g_app.now_meta.aud_label, "%s",
-             use_opus ? "Opus" : ((g_app.prefs.low_bw_audio && info->low_audio_url) ? "HE-AAC 48k" : "AAC-LC 128k"));
+             use_opus ? "Opus" : (use_low_aac ? "HE-AAC 48k" : "AAC-LC 128k"));
     snprintf(g_app.now_meta.client_used, sizeof g_app.now_meta.client_used, "%s",
              info->client_used[0] ? info->client_used : "Unknown");
     dbg_log("PLAY", "Resolved [%s] vid=%d (%dx%d) aud=%d (%s) mux=%d", g_app.now_meta.client_used,
@@ -452,8 +450,7 @@ static void on_player_resolved(void *ctx, YtMediaInfo *info)
             spec.primary_url = aud_url;
             spec.primary_len = aud_len;
             spec.want_video = false;
-            snprintf(msg, sizeof msg, "Playing %s - %s",
-                     use_opus ? "Opus" : ((g_app.prefs.low_bw_audio && info->low_audio_url) ? "48k M4A" : "M4A"),
+            snprintf(msg, sizeof msg, "Playing %s - %s", use_opus ? "Opus" : (use_low_aac ? "48k M4A" : "M4A"),
                      info->title);
         }
         spec.user_agent = info->stream_ua;
@@ -2167,9 +2164,10 @@ int main(void)
             if ((playing && g_app.want_video && !prebuf && !dl && !yt_client_busy(g_app.yt) && !updater_busy()) ||
                 (rec_vid && !yt_client_busy(g_app.yt) && !updater_busy())) {
                 if (proxy_miss || rec_need_net) {
-                    au_net_pump_budget(g_app.net, 4, 4);
+                    int b = vid_dec_has_altivec() ? 4 : 2;
+                    au_net_pump_budget(g_app.net, b, b);
                 } else if (au_net_active(g_app.net) > 0 &&
-                           (vid_dec_has_altivec() || (now - last_bg_net_tick) >= 2UL)) {
+                           (vid_dec_has_altivec() || (now - last_bg_net_tick) >= 3UL)) {
                     last_bg_net_tick = now;
                     au_net_pump_budget(g_app.net, 1, 1);
                 }
