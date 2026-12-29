@@ -17,6 +17,8 @@ static int32_t g_cb_b[256];
 
 /* Clamped lookup tables indexed by (y_pre + delta) covering [-384, +639] -> [0, 255] */
 static uint8_t g_clip8[1024];
+static uint32_t g_clip8_r[1024]; /* c << 16 */
+static uint32_t g_clip8_g[1024]; /* c << 8 */
 static uint16_t g_clip5_r[1024]; /* (c >> 3) << 10 */
 static uint16_t g_clip5_g[1024]; /* (c >> 3) << 5 */
 static uint16_t g_clip5_b[1024]; /* (c >> 3) */
@@ -46,6 +48,8 @@ void vid_blit_init(void)
         else if (v > 255)
             v = 255;
         g_clip8[i] = (uint8_t)v;
+        g_clip8_r[i] = (uint32_t)v << 16;
+        g_clip8_g[i] = (uint32_t)v << 8;
         uint16_t c5 = (uint16_t)(v >> 3);
         g_clip5_r[i] = (uint16_t)(c5 << 10);
         g_clip5_g[i] = (uint16_t)(c5 << 5);
@@ -181,6 +185,8 @@ void vid_blit_rgb32(const VidFrame *f, uint32_t *dst, int dst_stride_bytes, int 
     const int32_t *cbg = g_cb_g;
     const int32_t *cbb = g_cb_b;
     const uint8_t *c8 = g_clip8;
+    const uint32_t *c8r = g_clip8_r;
+    const uint32_t *c8g = g_clip8_g;
 
     int dst_step = dst_stride_bytes >> 2;
 
@@ -203,16 +209,16 @@ void vid_blit_rgb32(const VidFrame *f, uint32_t *dst, int dst_stride_bytes, int 
                 int db = cbb[cb];
 
                 int ya = ytab[y0[x]];
-                d0[x] = ((uint32_t)c8[ya + dr] << 16) | ((uint32_t)c8[ya + dg] << 8) | (uint32_t)c8[ya + db];
+                d0[x] = c8r[ya + dr] | c8g[ya + dg] | (uint32_t)c8[ya + db];
 
                 int yb = ytab[y0[x + 1]];
-                d0[x + 1] = ((uint32_t)c8[yb + dr] << 16) | ((uint32_t)c8[yb + dg] << 8) | (uint32_t)c8[yb + db];
+                d0[x + 1] = c8r[yb + dr] | c8g[yb + dg] | (uint32_t)c8[yb + db];
 
                 int yc = ytab[y1[x]];
-                d1[x] = ((uint32_t)c8[yc + dr] << 16) | ((uint32_t)c8[yc + dg] << 8) | (uint32_t)c8[yc + db];
+                d1[x] = c8r[yc + dr] | c8g[yc + dg] | (uint32_t)c8[yc + db];
 
                 int yd = ytab[y1[x + 1]];
-                d1[x + 1] = ((uint32_t)c8[yd + dr] << 16) | ((uint32_t)c8[yd + dg] << 8) | (uint32_t)c8[yd + db];
+                d1[x + 1] = c8r[yd + dr] | c8g[yd + dg] | (uint32_t)c8[yd + db];
             }
         }
         return;
@@ -237,10 +243,92 @@ void vid_blit_rgb32(const VidFrame *f, uint32_t *dst, int dst_stride_bytes, int 
             int cb = up[sx >> 1];
             int cr = vp[sx >> 1];
             int yv = ytab[yp[sx]];
-            dp[x] = ((uint32_t)c8[yv + crr[cr]] << 16) | ((uint32_t)c8[yv + cbg[cb] + crg[cr]] << 8) |
-                    (uint32_t)c8[yv + cbb[cb]];
+            dp[x] = c8r[yv + crr[cr]] | c8g[yv + cbg[cb] + crg[cr]] | (uint32_t)c8[yv + cbb[cb]];
             sx_fp += x_step;
         }
         sy_fp += y_step;
+    }
+}
+
+void vid_blit_uyvy(const VidFrame *f, uint8_t *dst, int dst_stride_bytes, bool yuv2_mode)
+{
+    if (!f || !f->y || !f->u || !f->v || !dst || f->width <= 0 || f->height <= 0 || f->y_stride < f->width ||
+        f->uv_stride < (f->width >> 1) || dst_stride_bytes < f->width * 2)
+        return;
+
+    int w2 = f->width & ~1;
+    int h2 = f->height & ~1;
+    int pairs = w2 >> 1;
+    bool word_ok = ((((uintptr_t)dst) & 3u) == 0 && (dst_stride_bytes & 3) == 0);
+
+    for (int y = 0; y < h2; y += 2) {
+        const uint8_t *y0 = f->y + y * f->y_stride;
+        const uint8_t *y1 = y0 + f->y_stride;
+        const uint8_t *up = f->u + (y >> 1) * f->uv_stride;
+        const uint8_t *vp = f->v + (y >> 1) * f->uv_stride;
+        uint8_t *d0 = dst + y * dst_stride_bytes;
+        uint8_t *d1 = d0 + dst_stride_bytes;
+
+        if (word_ok) {
+            uint32_t *dw0 = (uint32_t *)d0;
+            uint32_t *dw1 = (uint32_t *)d1;
+            if (!yuv2_mode) {
+                /* '2vuy': Cb Y0 Cr Y1 */
+                for (int px = 0; px < pairs; px++) {
+                    uint32_t u = up[px];
+                    uint32_t v = vp[px];
+                    int x = px << 1;
+#if defined(__BIG_ENDIAN__) || defined(__powerpc__) || defined(__ppc__)
+                    dw0[px] = (u << 24) | ((uint32_t)y0[x] << 16) | (v << 8) | (uint32_t)y0[x + 1];
+                    dw1[px] = (u << 24) | ((uint32_t)y1[x] << 16) | (v << 8) | (uint32_t)y1[x + 1];
+#else
+                    dw0[px] = u | ((uint32_t)y0[x] << 8) | (v << 16) | ((uint32_t)y0[x + 1] << 24);
+                    dw1[px] = u | ((uint32_t)y1[x] << 8) | (v << 16) | ((uint32_t)y1[x + 1] << 24);
+#endif
+                }
+            } else {
+                /* 'yuv2': Y0 (Cb^0x80) Y1 (Cr^0x80) */
+                for (int px = 0; px < pairs; px++) {
+                    uint32_t u = (uint32_t)up[px] ^ 0x80u;
+                    uint32_t v = (uint32_t)vp[px] ^ 0x80u;
+                    int x = px << 1;
+#if defined(__BIG_ENDIAN__) || defined(__powerpc__) || defined(__ppc__)
+                    dw0[px] = ((uint32_t)y0[x] << 24) | (u << 16) | ((uint32_t)y0[x + 1] << 8) | v;
+                    dw1[px] = ((uint32_t)y1[x] << 24) | (u << 16) | ((uint32_t)y1[x + 1] << 8) | v;
+#else
+                    dw0[px] = (uint32_t)y0[x] | (u << 8) | ((uint32_t)y0[x + 1] << 16) | (v << 24);
+                    dw1[px] = (uint32_t)y1[x] | (u << 8) | ((uint32_t)y1[x + 1] << 16) | (v << 24);
+#endif
+                }
+            }
+        } else {
+            for (int px = 0; px < pairs; px++) {
+                uint8_t u = up[px];
+                uint8_t v = vp[px];
+                int x = px << 1;
+                int o = px << 2;
+                if (!yuv2_mode) {
+                    d0[o] = u;
+                    d0[o + 1] = y0[x];
+                    d0[o + 2] = v;
+                    d0[o + 3] = y0[x + 1];
+                    d1[o] = u;
+                    d1[o + 1] = y1[x];
+                    d1[o + 2] = v;
+                    d1[o + 3] = y1[x + 1];
+                } else {
+                    u ^= 0x80u;
+                    v ^= 0x80u;
+                    d0[o] = y0[x];
+                    d0[o + 1] = u;
+                    d0[o + 2] = y0[x + 1];
+                    d0[o + 3] = v;
+                    d1[o] = y1[x];
+                    d1[o + 1] = u;
+                    d1[o + 2] = y1[x + 1];
+                    d1[o + 3] = v;
+                }
+            }
+        }
     }
 }

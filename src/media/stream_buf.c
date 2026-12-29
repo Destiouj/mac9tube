@@ -21,6 +21,7 @@ struct StreamBuf {
 
 #ifdef RECORDILLA_MACOS9
     short mac_ref;
+    Handle buf_h; /* TempNewHandle backing for sliding window (keeps AppFree roomy) */
 #else
     FILE *host_fp;
 #endif
@@ -256,6 +257,23 @@ static void fill_file_window(StreamBuf *sb, uint64_t target_off)
         sb->got_eof = true;
 }
 
+static void alloc_win_buf(StreamBuf *sb, size_t window_cap)
+{
+#ifdef RECORDILLA_MACOS9
+    OSErr err = noErr;
+    Handle h = TempNewHandle((Size)window_cap, &err);
+    if (h && err == noErr) {
+        HLock(h);
+        sb->buf_h = h;
+        sb->buf = (uint8_t *)*h;
+        sb->cap = window_cap;
+        return;
+    }
+#endif
+    sb->buf = au_alloc(window_cap);
+    sb->cap = window_cap;
+}
+
 StreamBuf *stream_buf_open_url(AuNet *net, const char *url, const char *user_agent, uint64_t expected_len,
                                size_t window_cap)
 {
@@ -268,8 +286,7 @@ StreamBuf *stream_buf_open_url(AuNet *net, const char *url, const char *user_age
     sb->net = net;
     sb->url = au_strndup(url, strlen(url));
     snprintf(sb->ua, sizeof sb->ua, "%s", user_agent ? user_agent : "");
-    sb->buf = au_alloc(window_cap);
-    sb->cap = window_cap;
+    alloc_win_buf(sb, window_cap);
     sb->total_len = expected_len;
     start_net_fetch(sb);
     return sb;
@@ -294,8 +311,7 @@ StreamBuf *stream_buf_open_mac_file(const FSSpec *spec, size_t window_cap)
     sb->is_file = true;
     sb->mac_ref = ref;
     sb->total_len = (uint64_t)eof;
-    sb->buf = au_alloc(window_cap);
-    sb->cap = window_cap;
+    alloc_win_buf(sb, window_cap);
     fill_file_window(sb, 0);
     return sb;
 }
@@ -320,8 +336,7 @@ StreamBuf *stream_buf_open_host_file(const char *path, size_t window_cap)
     sb->is_file = true;
     sb->host_fp = fp;
     sb->total_len = (uint64_t)eof;
-    sb->buf = au_alloc(window_cap);
-    sb->cap = window_cap;
+    alloc_win_buf(sb, window_cap);
     fill_file_window(sb, 0);
     return sb;
 }
@@ -345,7 +360,18 @@ void stream_buf_close(StreamBuf *sb)
 #endif
     }
     au_free(sb->url);
+#ifdef RECORDILLA_MACOS9
+    if (sb->buf_h) {
+        HUnlock(sb->buf_h);
+        DisposeHandle(sb->buf_h);
+        sb->buf_h = NULL;
+        sb->buf = NULL;
+    } else {
+        au_free(sb->buf);
+    }
+#else
     au_free(sb->buf);
+#endif
     au_free(sb);
 }
 

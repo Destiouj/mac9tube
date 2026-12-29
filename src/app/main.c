@@ -1426,13 +1426,14 @@ static void dbg_build_summary_header(char *out, size_t cap)
     snprintf(out, cap,
              "Mac9Tube %s Debug Report\r"
              "Mem: AppFree=%lu KB, TempFree=%lu KB\r"
-             "Prefs: vid=%d res=%dp opus=%d rec=%d grid=%d force=%s\r"
+             "Prefs: vid=%d res=%dp opus=%d rec=%d grid=%d vsync=%d force=%s\r"
              "DNS: entries=%u lookups=%lu hits=%lu\r"
              "Thumbs: cached=%d/%d queued=%d active=%d\r"
              "Now: vid=%s client=%s 403_fb=%d pos=%lu/%lu ms\r",
              MAC9TUBE_VERSION, fmem_kb, tmem_kb, g_app.want_video ? 1 : 0, g_app.prefs.video_res,
              g_app.prefs.low_bw_audio ? 1 : 0, g_app.prefs.use_recordilla ? 1 : 0, g_app.prefs.grid_view ? 1 : 0,
-             yt_force_client_name(yt_client_get_force(g_app.yt)), ds.entries, ds.lookups, ds.hits, tc_cached, tc_cap,
+             g_app.prefs.vsync ? 1 : 0, yt_force_client_name(yt_client_get_force(g_app.yt)), ds.entries, ds.lookups,
+             ds.hits, tc_cached, tc_cap,
              tc_q, tc_act, g_app.now_vid[0] ? g_app.now_vid : "-",
              g_app.now_meta.client_used[0] ? g_app.now_meta.client_used : "-", g_app.now_403_fallback ? 1 : 0,
              (unsigned long)rec_player_position_ms(g_app.rec), (unsigned long)rec_player_duration_ms(g_app.rec));

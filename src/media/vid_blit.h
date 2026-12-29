@@ -5,6 +5,7 @@
 
 #include "vid_dec.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* Initializes integer YCbCr lookup tables (safe to call multiple times). */
@@ -17,5 +18,9 @@ void vid_blit_rgb16(const VidFrame *f, uint16_t *dst, int dst_stride_bytes, int 
 
 /* Converts planar 4:2:0 YUV frame into Mac 32-bit xRGB8888 (0x00RRGGBB in native PPC order). */
 void vid_blit_rgb32(const VidFrame *f, uint32_t *dst, int dst_stride_bytes, int dst_w, int dst_h);
+
+/* Packs planar 4:2:0 YUV frame into 16-bit/pixel 4:2:2 YUV ('2vuy' UYVY when yuv2_mode==false,
+ * or 'yuv2' Y0(U^0x80)Y1(V^0x80) when yuv2_mode==true) for ATI/QuickTime ICM hardware YUV scaling. */
+void vid_blit_uyvy(const VidFrame *f, uint8_t *dst, int dst_stride_bytes, bool yuv2_mode);
 
 #endif

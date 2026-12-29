@@ -136,6 +136,11 @@ static bool vbl_bind(void)
 
     g_vbl_api.ok = g_vbl_api.NewRoutineDescriptor && g_vbl_api.DisposeRoutineDescriptor &&
                    ((g_vbl_api.SlotVInstall && g_vbl_api.SlotVRemove) || (g_vbl_api.VInstall && g_vbl_api.VRemove));
+    if (!g_vbl_api.ok) {
+        dbg_log("VBL", "Bind failed (rd=%d/%d slot=%d/%d sys=%d/%d)", g_vbl_api.NewRoutineDescriptor ? 1 : 0,
+                g_vbl_api.DisposeRoutineDescriptor ? 1 : 0, g_vbl_api.SlotVInstall ? 1 : 0,
+                g_vbl_api.SlotVRemove ? 1 : 0, g_vbl_api.VInstall ? 1 : 0, g_vbl_api.VRemove ? 1 : 0);
+    }
     return g_vbl_api.ok;
 }
 
@@ -157,6 +162,7 @@ static RecVblState *vbl_start(void)
     /* kRegisterBased (0x02), 0 params, void return, kPowerPCISA (1) */
     st->vbl_upp = g_vbl_api.NewRoutineDescriptor((void *)vbl_callback_proc, 0x00000002UL, 1);
     if (!st->vbl_upp) {
+        dbg_log("VBL", "NewRoutineDescriptor failed");
         if (st->code_held) {
             if (code_ptr)
                 UnholdMemory(code_ptr, 1024u);
@@ -183,6 +189,7 @@ static RecVblState *vbl_start(void)
     vbl_barrier();
 
     int slot = 0;
+    OSErr slot_err = noErr;
     if (g_vbl_api.SlotVInstall && g_vbl_api.SlotVRemove && g_vbl_api.GetDCtlEntry) {
         GDHandle gd = GetMainDevice();
         if (gd && *gd && (**gd).gdRefNum != 0) {
@@ -192,19 +199,27 @@ static RecVblState *vbl_start(void)
                 slot = (int)(uint8_t)dce->dCtlSlot;
             }
         }
-        if (slot > 0 && g_vbl_api.SlotVInstall(&st->task, (short)slot) == noErr) {
-            st->slot = slot;
-            st->installed_slot = true;
-            dbg_log("VBL", "Installed display VSync on slot %d", slot);
-            return st;
+        if (slot > 0) {
+            slot_err = g_vbl_api.SlotVInstall(&st->task, (short)slot);
+            if (slot_err == noErr) {
+                st->slot = slot;
+                st->installed_slot = true;
+                dbg_log("VBL", "Installed display VSync on slot %d", slot);
+                return st;
+            }
         }
     }
 
-    if (g_vbl_api.VInstall && g_vbl_api.VRemove && g_vbl_api.VInstall(&st->task) == noErr) {
-        st->installed_sys = true;
-        dbg_log("VBL", "Installed system VBL VSync (fallback)");
-        return st;
+    OSErr sys_err = -1;
+    if (g_vbl_api.VInstall && g_vbl_api.VRemove) {
+        sys_err = g_vbl_api.VInstall(&st->task);
+        if (sys_err == noErr) {
+            st->installed_sys = true;
+            dbg_log("VBL", "Installed system VBL VSync (fallback; slot=%d err=%d)", slot, (int)slot_err);
+            return st;
+        }
     }
+    dbg_log("VBL", "Install failed (slot=%d err=%d, sys_err=%d)", slot, (int)slot_err, (int)sys_err);
 
     g_vbl_state = NULL;
     vbl_barrier();
@@ -275,6 +290,95 @@ static void vbl_check_fallback(RecVblState *st)
     } else {
         dbg_log("VBL", "Slot %d silent (0 ticks) and VInstall unavailable", st->slot);
     }
+}
+
+/* ---- QuickTime ICM Hardware YUV Scaler ('2vuy' / 'yuv2' -> ATI Rage 2D/YUV accelerator) ----
+ * Used only when upscaling (fullscreen) so real iMac G3 / ATI Rage hardware handles YUV->RGB
+ * conversion and fullscreen scaling in ~2-5 ms instead of QuickDraw software CopyBits (~53 ms). */
+
+typedef struct __attribute__((packed)) RecImageDesc {
+    int32_t idSize;
+    uint32_t cType;
+    int32_t resvd1;
+    int16_t resvd2;
+    int16_t dataRefIndex;
+    int16_t version;
+    int16_t revisionLevel;
+    uint32_t vendor;
+    uint32_t temporalQuality;
+    uint32_t spatialQuality;
+    int16_t width;
+    int16_t height;
+    int32_t hRes;
+    int32_t vRes;
+    int32_t dataSize;
+    int16_t frameCount;
+    uint8_t name[32];
+    int16_t depth;
+    int16_t clutID;
+} RecImageDesc;
+
+_Static_assert(sizeof(RecImageDesc) == 86, "RecImageDesc must be 86 bytes");
+
+typedef struct RecMatrixRecord {
+    int32_t matrix[3][3];
+} RecMatrixRecord;
+
+typedef pascal OSErr (*IcmEnterMoviesFn)(void);
+typedef pascal OSErr (*IcmDecompBeginSFn)(long *seqID, Handle desc, Ptr data, long dataSize, CGrafPtr port,
+                                          GDHandle gdh, const Rect *srcRect, RecMatrixRecord *matrix, short mode,
+                                          RgnHandle mask, uint16_t flags, uint32_t accuracy, void *codec);
+typedef pascal OSErr (*IcmDecompFrameSFn)(long seqID, Ptr data, long dataSize, uint16_t inFlags, uint16_t *outFlags,
+                                          void *asyncCompletionProc);
+typedef pascal OSErr (*IcmSeqEndFn)(long seqID);
+typedef pascal void (*IcmRectMatrixFn)(RecMatrixRecord *matrix, const Rect *srcRect, const Rect *dstRect);
+
+static struct {
+    bool tried;
+    bool ok;
+    bool entered;
+    IcmEnterMoviesFn EnterMovies;
+    IcmDecompBeginSFn DecompressSequenceBeginS;
+    IcmDecompFrameSFn DecompressSequenceFrameS;
+    IcmSeqEndFn CDSequenceEnd;
+    IcmRectMatrixFn RectMatrix;
+} g_icm_api;
+
+static bool icm_bind(void)
+{
+    if (g_icm_api.tried)
+        return g_icm_api.ok;
+    g_icm_api.tried = true;
+
+    ConnectionID conn;
+    Ptr main_addr = NULL;
+    Str255 err;
+    if (GetSharedLibrary((ConstStr63Param) "\pQuickTimeLib", kPowerPCArch, kReferenceCFrag, &conn, &main_addr, err) !=
+        noErr) {
+        dbg_log("ICM", "QuickTimeLib not found -> using QuickDraw CopyBits");
+        return false;
+    }
+
+    SymClass cls;
+    Ptr sym = NULL;
+    if (FindSymbol(conn, (ConstStr255Param) "\pEnterMovies", &sym, &cls) == noErr)
+        g_icm_api.EnterMovies = (IcmEnterMoviesFn)sym;
+    if (FindSymbol(conn, (ConstStr255Param) "\pDecompressSequenceBeginS", &sym, &cls) == noErr)
+        g_icm_api.DecompressSequenceBeginS = (IcmDecompBeginSFn)sym;
+    if (FindSymbol(conn, (ConstStr255Param) "\pDecompressSequenceFrameS", &sym, &cls) == noErr)
+        g_icm_api.DecompressSequenceFrameS = (IcmDecompFrameSFn)sym;
+    if (FindSymbol(conn, (ConstStr255Param) "\pCDSequenceEnd", &sym, &cls) == noErr)
+        g_icm_api.CDSequenceEnd = (IcmSeqEndFn)sym;
+    if (FindSymbol(conn, (ConstStr255Param) "\pRectMatrix", &sym, &cls) == noErr)
+        g_icm_api.RectMatrix = (IcmRectMatrixFn)sym;
+
+    g_icm_api.ok = g_icm_api.DecompressSequenceBeginS && g_icm_api.DecompressSequenceFrameS &&
+                   g_icm_api.CDSequenceEnd && g_icm_api.RectMatrix;
+    if (g_icm_api.ok && g_icm_api.EnterMovies && !g_icm_api.entered) {
+        if (g_icm_api.EnterMovies() == noErr)
+            g_icm_api.entered = true;
+    }
+    return g_icm_api.ok;
 }
 
 enum {
@@ -382,6 +486,20 @@ struct RecPlayer {
     int gw_depth;
     Rect vid_dst_rect;
     bool have_frame;
+
+    /* QuickTime ICM hardware YUV scaler state (fullscreen upscaling on ATI Rage / Mac OS 9) */
+    long icm_seq;
+    Handle icm_desc_h;
+    Handle icm_buf_h;
+    uint8_t *icm_buf;
+    size_t icm_buf_size;
+    WindowPtr icm_win;
+    Rect icm_dst_rect;
+    int icm_w;
+    int icm_h;
+    bool icm_is_yuv2;
+    bool icm_have_frame;
+    bool icm_failed;
 
     /* Transport bar hit rects (window-local to active window) */
     Rect r_bar;
@@ -498,8 +616,173 @@ static void set_error(RecPlayer *p, const char *msg)
     set_status(p, msg ? msg : "Playback error.");
 }
 
+static void free_icm(RecPlayer *p)
+{
+    if (!p)
+        return;
+    if (p->icm_seq && g_icm_api.CDSequenceEnd) {
+        g_icm_api.CDSequenceEnd(p->icm_seq);
+        p->icm_seq = 0;
+    }
+    if (p->icm_desc_h) {
+        DisposeHandle(p->icm_desc_h);
+        p->icm_desc_h = NULL;
+    }
+    if (p->icm_buf_h) {
+        HUnlock(p->icm_buf_h);
+        DisposeHandle(p->icm_buf_h);
+        p->icm_buf_h = NULL;
+        p->icm_buf = NULL;
+    } else if (p->icm_buf) {
+        au_free(p->icm_buf);
+        p->icm_buf = NULL;
+    }
+    p->icm_buf_size = 0;
+    p->icm_win = NULL;
+    p->icm_w = 0;
+    p->icm_h = 0;
+    p->icm_have_frame = false;
+}
+
+static bool ensure_icm(RecPlayer *p, WindowPtr aw, int w, int h, const Rect *dst)
+{
+    if (!p || !aw || !dst || w <= 0 || h <= 0 || p->icm_failed)
+        return false;
+    w &= ~1;
+    h &= ~1;
+    if (w < 16 || h < 16)
+        return false;
+
+    if (p->icm_seq && p->icm_win == aw && p->icm_w == w && p->icm_h == h &&
+        p->icm_dst_rect.left == dst->left && p->icm_dst_rect.top == dst->top &&
+        p->icm_dst_rect.right == dst->right && p->icm_dst_rect.bottom == dst->bottom) {
+        return true;
+    }
+
+    free_icm(p);
+    if (!icm_bind()) {
+        p->icm_failed = true;
+        return false;
+    }
+
+    size_t bsz = (size_t)w * (size_t)h * 2u;
+    OSErr mem_err = noErr;
+    Handle bh = TempNewHandle((Size)bsz, &mem_err);
+    if (bh && mem_err == noErr) {
+        HLock(bh);
+        p->icm_buf_h = bh;
+        p->icm_buf = (uint8_t *)*bh;
+    } else {
+        p->icm_buf = au_alloc(bsz);
+    }
+    if (!p->icm_buf) {
+        p->icm_failed = true;
+        return false;
+    }
+    p->icm_buf_size = bsz;
+    memset(p->icm_buf, 0x80, bsz);
+
+    Handle dh = NewHandle(sizeof(RecImageDesc));
+    if (!dh) {
+        free_icm(p);
+        p->icm_failed = true;
+        return false;
+    }
+    memset(*dh, 0, sizeof(RecImageDesc));
+    p->icm_desc_h = dh;
+
+    Rect src;
+    SetRect(&src, 0, 0, (short)h, (short)w);
+    RecMatrixRecord mat;
+    memset(&mat, 0, sizeof mat);
+    g_icm_api.RectMatrix(&mat, &src, dst);
+
+    /* Try '2vuy' (QT4+ ATI Rage 128/Pro hardware YUV422) first, then 'yuv2' (QT2.5+ universal). */
+    static const uint32_t kTypes[2] = {0x32767579UL, 0x79757632UL};
+    static const uint16_t kFlags[2] = {0x0002u, 0x0000u}; /* codecFlagUseScreenBuffer, then default */
+
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)aw);
+    ForeColor(blackColor);
+    BackColor(whiteColor);
+
+    OSErr last_err = -1;
+    for (int ti = 0; ti < 2; ti++) {
+        RecImageDesc *id = (RecImageDesc *)(*dh);
+        memset(id, 0, sizeof *id);
+        id->idSize = (int32_t)sizeof(RecImageDesc);
+        id->cType = kTypes[ti];
+        id->vendor = 0x6170706CUL; /* 'appl' */
+        id->temporalQuality = 0x00000200UL;
+        id->spatialQuality = 0x00000200UL;
+        id->width = (int16_t)w;
+        id->height = (int16_t)h;
+        id->hRes = 72L << 16;
+        id->vRes = 72L << 16;
+        id->dataSize = (int32_t)bsz;
+        id->frameCount = 1;
+        id->depth = 24;
+        id->clutID = -1;
+
+        for (int fi = 0; fi < 2; fi++) {
+            long seq = 0;
+            last_err = g_icm_api.DecompressSequenceBeginS(&seq, dh, (Ptr)p->icm_buf, (long)bsz, (CGrafPtr)aw, NULL,
+                                                          &src, &mat, srcCopy, NULL, kFlags[fi], 0x00000200UL,
+                                                          (void *)(intptr_t)(-1));
+            if (last_err != noErr || seq == 0) {
+                last_err = g_icm_api.DecompressSequenceBeginS(&seq, dh, (Ptr)p->icm_buf, (long)bsz, (CGrafPtr)aw,
+                                                              NULL, &src, &mat, srcCopy, NULL, kFlags[fi],
+                                                              0x00000200UL, NULL);
+            }
+            if (last_err == noErr && seq != 0) {
+                SetPort(saved);
+                p->icm_seq = seq;
+                p->icm_win = aw;
+                p->icm_dst_rect = *dst;
+                p->icm_w = w;
+                p->icm_h = h;
+                p->icm_is_yuv2 = (ti == 1);
+                dbg_log("ICM", "Hardware YUV scaler active: '%s' %dx%d -> %dx%d (flags=0x%X)",
+                        ti == 0 ? "2vuy" : "yuv2", w, h, (int)(dst->right - dst->left), (int)(dst->bottom - dst->top),
+                        (unsigned)kFlags[fi]);
+                return true;
+            }
+        }
+    }
+    SetPort(saved);
+    dbg_log("ICM", "DecompressSequenceBeginS failed (err=%d) -> using QuickDraw CopyBits", (int)last_err);
+    free_icm(p);
+    p->icm_failed = true;
+    return false;
+}
+
+static bool blit_icm_frame(RecPlayer *p)
+{
+    WindowPtr aw = active_win(p);
+    if (!p || !aw || !p->icm_seq || !p->icm_buf || p->icm_win != aw)
+        return false;
+    GrafPtr saved;
+    GetPort(&saved);
+    SetPort((GrafPtr)aw);
+    ForeColor(blackColor);
+    BackColor(whiteColor);
+    uint16_t out_flags = 0;
+    OSErr err = g_icm_api.DecompressSequenceFrameS(p->icm_seq, (Ptr)p->icm_buf, (long)p->icm_buf_size, 0, &out_flags,
+                                                   NULL);
+    SetPort(saved);
+    if (err != noErr) {
+        dbg_log("ICM", "Frame blit failed (err=%d) -> fallback to CopyBits", (int)err);
+        free_icm(p);
+        p->icm_failed = true;
+        return false;
+    }
+    return true;
+}
+
 static void free_gworld(RecPlayer *p)
 {
+    free_icm(p);
     if (p->gw) {
         DisposeGWorld(p->gw);
         p->gw = NULL;
@@ -658,7 +941,13 @@ static bool ensure_gworld(RecPlayer *p, int w, int h)
 static void blit_gworld_to_window(RecPlayer *p)
 {
     WindowPtr aw = active_win(p);
-    if (!aw || !p->gw || !p->have_frame)
+    if (!aw || !p->have_frame)
+        return;
+    if (p->icm_seq && p->icm_have_frame && p->icm_win == aw) {
+        blit_icm_frame(p);
+        return;
+    }
+    if (!p->gw)
         return;
     PixMapHandle pm = GetGWorldPixMap(p->gw);
     if (!pm || !GetPixBaseAddr(pm))
@@ -934,6 +1223,8 @@ static bool start_decoders(RecPlayer *p)
         if (p->vdec && p->vsync_enabled && !p->vbl) {
             p->vbl = vbl_start();
             p->vbl_stalled = false;
+        } else if (p->vdec && !p->vsync_enabled) {
+            dbg_log("VBL", "VSync disabled in Options");
         }
     }
     p->g3_skip_b = false;
@@ -1367,10 +1658,10 @@ static void step_playing(RecPlayer *p)
                     p->g3_skip_b = false;
                 vid_dec_set_skip(p->vdec, 2, p->g3_skip_b ? 1 : 0);
             } else {
-                if (late > 300)
+                if (late > 180)
                     vid_dec_set_skip(p->vdec, 2, 1);
-                else if (late > 120)
-                    vid_dec_set_skip(p->vdec, 1, 0);
+                else if (late > 100)
+                    vid_dec_set_skip(p->vdec, 2, 0);
                 else if (late < 40)
                     vid_dec_set_skip(p->vdec, 0, 0);
             }
@@ -1419,65 +1710,114 @@ static void step_playing(RecPlayer *p)
             p->v_idx++;
             unsigned long now_tick = TickCount();
             bool force_paint = (now_tick - p->last_paint_tick) >= 15UL;
-            if (rc == 1 && (late < 200 || force_paint || !p->have_frame)) {
+            if (rc == 1 && (late < 300 || force_paint || !p->have_frame)) {
+                WindowPtr aw = active_win(p);
                 int dst_w = p->vid_dst_rect.right - p->vid_dst_rect.left;
                 int dst_h = p->vid_dst_rect.bottom - p->vid_dst_rect.top;
-                /* Never CPU-upscale: keep GWorld <= native decoded frame size so 1:1 2x2 word-packed
-                 * blitter runs at full speed and QuickDraw/ATI hardware CopyBits scales to fullscreen! */
-                int gw_w = (frame.width < dst_w) ? frame.width : dst_w;
-                int gw_h = (frame.height < dst_h) ? frame.height : dst_h;
-                gw_w &= ~1;
-                gw_h &= ~1;
-                if (gw_w < 16)
-                    gw_w = frame.width;
-                if (gw_h < 16)
-                    gw_h = frame.height;
-                if (ensure_gworld(p, gw_w, gw_h)) {
-                    PixMapHandle pm = GetGWorldPixMap(p->gw);
-                    Ptr base = pm ? GetPixBaseAddr(pm) : NULL;
-                    int stride = pm ? ((**pm).rowBytes & 0x3FFF) : 0;
-                    if (base && stride > 0) {
-                        uint32_t yt0 = au_mac_clock_us();
-                        if (p->gw_depth == 16)
-                            vid_blit_rgb16(&frame, (uint16_t *)base, stride, gw_w, gw_h);
-                        else
-                            vid_blit_rgb32(&frame, (uint32_t *)base, stride, gw_w, gw_h);
-                        p->perf_yuv_us += (uint32_t)(au_mac_clock_us() - yt0);
-                        p->have_frame = true;
-                        p->last_paint_tick = now_tick;
-                        if (p->seek_wait_video) {
-                            p->seek_wait_video = false;
-                            p->vclock_start_tick = now_tick;
-                            if (p->seek_aud_target_ms >= 0)
-                                p->seek_aud_target_ms = (int32_t)s->pts_ms;
-                        }
-                        /* VSync: wait for the exact CRT vertical blanking edge when on time
-                         * so CopyBits races ahead of scanline 0 with zero tearing. Uses a
-                         * 22 ms microsecond timeout (never TickCount<2!) and auto-falls back
-                         * to VInstall if SlotVInstall never ticks on this PCI display slot. */
-                        if (p->vsync_enabled && p->vbl && !p->vbl_stalled) {
-                            vbl_check_fallback(p->vbl);
-                            if (late < 120) {
-                                uint32_t cur_vbl = p->vbl->vbl_ticks;
-                                if (cur_vbl > 0) {
-                                    uint32_t vt0 = au_mac_clock_us();
-                                    while (p->vbl->vbl_ticks == cur_vbl && (uint32_t)(au_mac_clock_us() - vt0) < 22000u) {
-                                        /* Wait for CRT beam retrace */
-                                    }
-                                    p->perf_vsync_us += (uint32_t)(au_mac_clock_us() - vt0);
-                                    if (p->vbl->vbl_ticks == cur_vbl) {
-                                        if (++p->vbl->consecutive_timeouts >= 5)
-                                            p->vbl_stalled = true;
-                                    } else {
-                                        p->vbl->consecutive_timeouts = 0;
-                                    }
+                bool want_icm = (p->fs_win != NULL && aw == p->fs_win && !p->icm_failed &&
+                                 (dst_w > frame.width || dst_h > frame.height));
+                bool used_icm = false;
+                if (want_icm && ensure_icm(p, aw, frame.width, frame.height, &p->vid_dst_rect)) {
+                    uint32_t yt0 = au_mac_clock_us();
+                    vid_blit_uyvy(&frame, p->icm_buf, p->icm_w * 2, p->icm_is_yuv2);
+                    p->perf_yuv_us += (uint32_t)(au_mac_clock_us() - yt0);
+                    p->icm_have_frame = true;
+                    p->have_frame = true;
+                    p->last_paint_tick = now_tick;
+                    if (p->seek_wait_video) {
+                        p->seek_wait_video = false;
+                        p->vclock_start_tick = now_tick;
+                        if (p->seek_aud_target_ms >= 0)
+                            p->seek_aud_target_ms = (int32_t)s->pts_ms;
+                    }
+                    if (p->vsync_enabled && p->vbl && !p->vbl_stalled) {
+                        vbl_check_fallback(p->vbl);
+                        if (late < 120) {
+                            uint32_t cur_vbl = p->vbl->vbl_ticks;
+                            if (cur_vbl > 0) {
+                                uint32_t vt0 = au_mac_clock_us();
+                                while (p->vbl->vbl_ticks == cur_vbl && (uint32_t)(au_mac_clock_us() - vt0) < 22000u) {
+                                    /* Wait for CRT beam retrace */
+                                }
+                                p->perf_vsync_us += (uint32_t)(au_mac_clock_us() - vt0);
+                                if (p->vbl->vbl_ticks == cur_vbl) {
+                                    if (++p->vbl->consecutive_timeouts >= 5)
+                                        p->vbl_stalled = true;
+                                } else {
+                                    p->vbl->consecutive_timeouts = 0;
                                 }
                             }
                         }
-                        uint32_t ct0 = au_mac_clock_us();
-                        blit_gworld_to_window(p);
+                    }
+                    uint32_t ct0 = au_mac_clock_us();
+                    if (blit_icm_frame(p)) {
                         p->perf_copy_us += (uint32_t)(au_mac_clock_us() - ct0);
                         p->perf_frames_painted++;
+                        used_icm = true;
+                    }
+                } else if (!want_icm && p->icm_seq) {
+                    free_icm(p);
+                }
+
+                if (!used_icm) {
+                    /* Never CPU-upscale: keep GWorld <= native decoded frame size so 1:1 2x2 word-packed
+                     * blitter runs at full speed and QuickDraw/ATI hardware CopyBits scales to fullscreen! */
+                    int gw_w = (frame.width < dst_w) ? frame.width : dst_w;
+                    int gw_h = (frame.height < dst_h) ? frame.height : dst_h;
+                    gw_w &= ~1;
+                    gw_h &= ~1;
+                    if (gw_w < 16)
+                        gw_w = frame.width;
+                    if (gw_h < 16)
+                        gw_h = frame.height;
+                    if (ensure_gworld(p, gw_w, gw_h)) {
+                        PixMapHandle pm = GetGWorldPixMap(p->gw);
+                        Ptr base = pm ? GetPixBaseAddr(pm) : NULL;
+                        int stride = pm ? ((**pm).rowBytes & 0x3FFF) : 0;
+                        if (base && stride > 0) {
+                            uint32_t yt0 = au_mac_clock_us();
+                            if (p->gw_depth == 16)
+                                vid_blit_rgb16(&frame, (uint16_t *)base, stride, gw_w, gw_h);
+                            else
+                                vid_blit_rgb32(&frame, (uint32_t *)base, stride, gw_w, gw_h);
+                            p->perf_yuv_us += (uint32_t)(au_mac_clock_us() - yt0);
+                            p->have_frame = true;
+                            p->last_paint_tick = now_tick;
+                            if (p->seek_wait_video) {
+                                p->seek_wait_video = false;
+                                p->vclock_start_tick = now_tick;
+                                if (p->seek_aud_target_ms >= 0)
+                                    p->seek_aud_target_ms = (int32_t)s->pts_ms;
+                            }
+                            /* VSync: wait for the exact CRT vertical blanking edge when on time
+                             * so CopyBits races ahead of scanline 0 with zero tearing. Uses a
+                             * 22 ms microsecond timeout (never TickCount<2!) and auto-falls back
+                             * to VInstall if SlotVInstall never ticks on this PCI display slot. */
+                            if (p->vsync_enabled && p->vbl && !p->vbl_stalled) {
+                                vbl_check_fallback(p->vbl);
+                                if (late < 120) {
+                                    uint32_t cur_vbl = p->vbl->vbl_ticks;
+                                    if (cur_vbl > 0) {
+                                        uint32_t vt0 = au_mac_clock_us();
+                                        while (p->vbl->vbl_ticks == cur_vbl &&
+                                               (uint32_t)(au_mac_clock_us() - vt0) < 22000u) {
+                                            /* Wait for CRT beam retrace */
+                                        }
+                                        p->perf_vsync_us += (uint32_t)(au_mac_clock_us() - vt0);
+                                        if (p->vbl->vbl_ticks == cur_vbl) {
+                                            if (++p->vbl->consecutive_timeouts >= 5)
+                                                p->vbl_stalled = true;
+                                        } else {
+                                            p->vbl->consecutive_timeouts = 0;
+                                        }
+                                    }
+                                }
+                            }
+                            uint32_t ct0 = au_mac_clock_us();
+                            blit_gworld_to_window(p);
+                            p->perf_copy_us += (uint32_t)(au_mac_clock_us() - ct0);
+                            p->perf_frames_painted++;
+                        }
                     }
                 }
                 break; /* Painted a frame; yield back to audio & event loop */
@@ -1504,11 +1844,20 @@ static void step_playing(RecPlayer *p)
             uint32_t cur_vbl_t = p->vbl ? p->vbl->vbl_ticks : 0;
             unsigned long vbl_hz = (unsigned long)(((uint64_t)(cur_vbl_t - p->perf_vbl_start) * 1000ULL) / (uint64_t)dt_ms);
             p->perf_vbl_start = cur_vbl_t;
+            char mode_tag[16];
+            int pw = p->gw_w, ph = p->gw_h;
+            if (p->icm_seq) {
+                snprintf(mode_tag, sizeof mode_tag, "%s", p->icm_is_yuv2 ? "yuv2" : "2vuy");
+                pw = p->icm_w;
+                ph = p->icm_h;
+            } else {
+                snprintf(mode_tag, sizeof mode_tag, "%db", p->gw_depth);
+            }
             snprintf(p->last_perf_line, sizeof p->last_perf_line,
-                     "%lu.%lufps %db %dx%d d:%lu.%lu y:%lu.%lu v:%lu.%lu(%luHz) c:%lu.%lu a:%lu%% n:%lu%% L:%ld",
-                     fps10 / 10UL, fps10 % 10UL, p->gw_depth, p->gw_w, p->gw_h, dec10 / 10UL, dec10 % 10UL,
-                     yuv10 / 10UL, yuv10 % 10UL, vs10 / 10UL, vs10 % 10UL, vbl_hz, cb10 / 10UL, cb10 % 10UL, aud_pct,
-                     net_pct, (long)p->perf_max_late_ms);
+                     "%lu.%lufps %s %dx%d d:%lu.%lu y:%lu.%lu v:%lu.%lu(%luHz) c:%lu.%lu a:%lu%% n:%lu%% L:%ld",
+                     fps10 / 10UL, fps10 % 10UL, mode_tag, pw, ph, dec10 / 10UL, dec10 % 10UL, yuv10 / 10UL,
+                     yuv10 % 10UL, vs10 / 10UL, vs10 % 10UL, vbl_hz, cb10 / 10UL, cb10 % 10UL, aud_pct, net_pct,
+                     (long)p->perf_max_late_ms);
             dbg_log("PERF", "%s", p->last_perf_line);
 
             p->perf_win_start_ms = now_clock_ms;
@@ -1582,6 +1931,7 @@ RecPlayer *rec_player_new(WindowPtr win, AuNet *net)
 
 static void close_fs_win(RecPlayer *p)
 {
+    free_icm(p);
     if (p->fs_win) {
         DisposeWindow(p->fs_win);
         p->fs_win = NULL;
@@ -1612,6 +1962,7 @@ void rec_player_stop(RecPlayer *p)
     vbl_stop(p->vbl);
     p->vbl = NULL;
     p->vbl_stalled = false;
+    p->icm_failed = false;
     free_gworld(p);
     close_fs_win(p);
 
@@ -1862,6 +2213,8 @@ void rec_player_set_fullscreen(RecPlayer *p, bool on)
         return;
 
     if (on) {
+        free_icm(p);
+        p->icm_failed = false;
         fs_hide_chrome(p);
         Rect fr = qd.screenBits.bounds;
         WindowPtr fw = NewCWindow(NULL, &fr, (ConstStr255Param) "\p", true, kPlainDBoxProc,
