@@ -693,7 +693,7 @@ static bool ensure_icm(RecPlayer *p, WindowPtr aw, int w, int h, const Rect *dst
     p->icm_desc_h = dh;
 
     Rect src;
-    SetRect(&src, 0, 0, (short)h, (short)w);
+    SetRect(&src, 0, 0, (short)w, (short)h);
     RecMatrixRecord mat;
     memset(&mat, 0, sizeof mat);
     g_icm_api.RectMatrix(&mat, &src, dst);
