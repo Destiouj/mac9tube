@@ -2191,6 +2191,16 @@ void rec_player_toggle_pause(RecPlayer *p)
         p->vclock_base_ms = rec_player_position_ms(p);
     else
         p->vclock_start_tick = TickCount();
+    if (!p->paused) {
+        /* Reset rolling perf window on resume so pause duration doesn't skew FPS/net stats */
+        p->perf_win_start_ms = au_mac_clock_ms();
+        p->perf_dec_us = p->perf_yuv_us = p->perf_vsync_us = p->perf_copy_us = 0;
+        p->perf_aud_us = p->perf_net_us = 0;
+        p->perf_dec_calls = p->perf_frames_painted = 0;
+        p->perf_max_late_ms = 0;
+        p->last_paint_tick = TickCount();
+    }
+    dbg_log("PLAY", "%s at %lu ms", p->paused ? "Paused" : "Resumed", (unsigned long)rec_player_position_ms(p));
     draw_ctrl_bar(p);
 }
 
@@ -2420,7 +2430,8 @@ bool rec_player_event(RecPlayer *p, const EventRecord *ev)
             }
             if ((ev->modifiers & cmdKey) == 0) {
                 if (ch == ' ') {
-                    rec_player_toggle_pause(p);
+                    if (ev->what == keyDown)
+                        rec_player_toggle_pause(p);
                     return true;
                 }
                 if (ch == 0x1C) { /* Left arrow: -10s */
@@ -2519,7 +2530,7 @@ bool rec_player_event(RecPlayer *p, const EventRecord *ev)
 
 bool rec_player_is_busy(const RecPlayer *p) { return p && (p->state != PS_IDLE && p->state != PS_ERROR); }
 bool rec_player_is_playing(const RecPlayer *p) { return p && p->state == PS_PLAYING; }
-bool rec_player_is_video_active(const RecPlayer *p) { return p && p->state == PS_PLAYING && p->vdec != NULL; }
+bool rec_player_is_video_active(const RecPlayer *p) { return p && p->state == PS_PLAYING && p->vdec != NULL && !p->paused; }
 
 bool rec_player_needs_net(const RecPlayer *p)
 {
@@ -2666,7 +2677,7 @@ void rec_player_fail_refresh(RecPlayer *p, const char *msg)
 
 void rec_player_note_net_us(RecPlayer *p, uint32_t us)
 {
-    if (p && p->state == PS_PLAYING && p->vdec)
+    if (p && p->state == PS_PLAYING && p->vdec && !p->paused)
         p->perf_net_us += us;
 }
 

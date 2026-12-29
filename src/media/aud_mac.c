@@ -160,6 +160,13 @@ struct AudMac {
     bool hdrs_held;
     bool buf_held[kAudHwBufs];
     bool slot_busy[kAudHwBufs];
+    uint32_t slot_frames[kAudHwBufs];
+    int busy_order[kAudHwBufs];
+    int busy_count;
+    int saved_slots[kAudHwBufs];
+    uint32_t saved_frames[kAudHwBufs];
+    int saved_count;
+    uint32_t saved_skip_frames;
     RecExtSoundHeader hdrs[kAudHwBufs];
     int16_t *hw_bufs[kAudHwBufs];
 #endif
@@ -312,6 +319,15 @@ void aud_mac_idle(AudMac *am)
         if (am->cb_state->slot_done[i]) {
             am->cb_state->slot_done[i] = 0;
             am->slot_busy[i] = false;
+            am->slot_frames[i] = 0;
+            for (int k = 0; k < am->busy_count; k++) {
+                if (am->busy_order[k] == i) {
+                    for (int m = k; m + 1 < am->busy_count; m++)
+                        am->busy_order[m] = am->busy_order[m + 1];
+                    am->busy_count--;
+                    break;
+                }
+            }
         }
     }
     uint32_t played = am->cb_state->played_frames;
@@ -329,10 +345,7 @@ void aud_mac_idle(AudMac *am)
         if (am->slot_busy[i])
             continue;
         /* Wait for a full 4096-frame block unless we have at least 1024 frames and nothing else busy */
-        int busy_cnt = 0;
-        for (int k = 0; k < kAudHwBufs; k++)
-            if (am->slot_busy[k])
-                busy_cnt++;
+        int busy_cnt = am->busy_count;
         int min_chunk = (busy_cnt == 0) ? 1024 : kAudHwFrames;
         if (am->ring_count < min_chunk)
             break;
@@ -348,6 +361,7 @@ void aud_mac_idle(AudMac *am)
         am->ring_r = (am->ring_r + take) % kAudRingFrames;
         am->ring_count -= take;
 
+        am->hdrs[i].samplePtr = (uint32_t)(uintptr_t)am->hw_bufs[i];
         am->hdrs[i].numFrames = (uint32_t)take;
         RecSndCommand bcmd;
         bcmd.cmd = kRecBufferCmd;
@@ -363,6 +377,9 @@ void aud_mac_idle(AudMac *am)
         snd_barrier();
         if (SND.SndDoCommand(am->chan, &bcmd, true) == noErr && SND.SndDoCommand(am->chan, &ccmd, true) == noErr) {
             am->slot_busy[i] = true;
+            am->slot_frames[i] = (uint32_t)take;
+            if (am->busy_count < kAudHwBufs)
+                am->busy_order[am->busy_count++] = i;
             am->total_queued_frames += (uint64_t)take;
             if (busy_cnt == 0)
                 am->last_tick_sync = TickCount();
@@ -385,6 +402,8 @@ bool aud_mac_is_drained(const AudMac *am)
     if (am->ring_count > 0)
         return false;
 #ifdef RECORDILLA_MACOS9
+    if (am->saved_count > 0)
+        return false;
     for (int i = 0; i < kAudHwBufs; i++) {
         if (am->slot_busy[i])
             return false;
@@ -416,8 +435,13 @@ void aud_mac_flush(AudMac *am, uint32_t new_base_ms)
     }
     am->last_seen_played = 0;
     am->last_tick_sync = TickCount();
-    for (int i = 0; i < kAudHwBufs; i++)
+    am->busy_count = 0;
+    am->saved_count = 0;
+    am->saved_skip_frames = 0;
+    for (int i = 0; i < kAudHwBufs; i++) {
         am->slot_busy[i] = false;
+        am->slot_frames[i] = 0;
+    }
     if (am->chan) {
         RecSndCommand fcmd = {kRecFlushCmd, 0, 0};
         RecSndCommand qcmd = {kRecQuietCmd, 0, 0};
@@ -432,12 +456,101 @@ void aud_mac_set_paused(AudMac *am, bool paused)
     if (!am || am->paused == paused)
         return;
     if (paused) {
-        uint32_t cur_ms = aud_mac_clock_ms(am);
-        aud_mac_flush(am, cur_ms);
+#ifdef RECORDILLA_MACOS9
+        /* Silence hardware & freeze generation FIRST so no callback can race our harvest,
+         * then save remaining unplayed hw_bufs (and keep am->ring) so resume is sample-exact! */
+        if (am->cb_state) {
+            am->cb_state->generation = (am->cb_state->generation + 1u) & 0x0FFFu;
+            if (am->cb_state->generation == 0)
+                am->cb_state->generation = 1;
+            snd_barrier();
+        }
+        if (am->chan) {
+            RecSndCommand fcmd = {kRecFlushCmd, 0, 0};
+            RecSndCommand qcmd = {kRecQuietCmd, 0, 0};
+            SND.SndDoImmediate(am->chan, &fcmd);
+            SND.SndDoImmediate(am->chan, &qcmd);
+        }
+        if (am->cb_state) {
+            for (int i = 0; i < kAudHwBufs; i++) {
+                if (am->cb_state->slot_done[i]) {
+                    am->cb_state->slot_done[i] = 0;
+                    am->slot_busy[i] = false;
+                    am->slot_frames[i] = 0;
+                    for (int k = 0; k < am->busy_count; k++) {
+                        if (am->busy_order[k] == i) {
+                            for (int m = k; m + 1 < am->busy_count; m++)
+                                am->busy_order[m] = am->busy_order[m + 1];
+                            am->busy_count--;
+                            break;
+                        }
+                    }
+                }
+            }
+            uint32_t played = am->cb_state->played_frames;
+            if (played != am->last_seen_played) {
+                am->total_played_frames += (uint32_t)(played - am->last_seen_played);
+                am->last_tick_sync = TickCount();
+            }
+            am->cb_state->played_frames = 0;
+            snd_barrier();
+        }
+        am->last_seen_played = 0;
+        am->saved_count = 0;
+        am->saved_skip_frames = 0;
+        if (am->busy_count > 0) {
+            unsigned long dt = TickCount() - am->last_tick_sync;
+            uint32_t est = (uint32_t)(((uint64_t)dt * (uint64_t)am->sample_rate) / 60ULL);
+            int s0 = am->busy_order[0];
+            if (est > am->slot_frames[s0])
+                est = am->slot_frames[s0];
+            am->total_played_frames += (uint64_t)est;
+            am->saved_skip_frames = est;
+            for (int k = 0; k < am->busy_count; k++) {
+                int s = am->busy_order[k];
+                am->saved_slots[k] = s;
+                am->saved_frames[k] = am->slot_frames[s];
+            }
+            am->saved_count = am->busy_count;
+        }
+        am->busy_count = 0;
+        for (int i = 0; i < kAudHwBufs; i++) {
+            am->slot_busy[i] = false;
+            am->slot_frames[i] = 0;
+        }
+#endif
         am->paused = true;
     } else {
         am->paused = false;
 #ifdef RECORDILLA_MACOS9
+        /* Re-queue unplayed hardware buffers in exact FIFO order (trimming played prefix). */
+        if (am->chan && am->cb_state) {
+            for (int k = 0; k < am->saved_count; k++) {
+                int s = am->saved_slots[k];
+                uint32_t skip = (k == 0) ? am->saved_skip_frames : 0u;
+                if (skip >= am->saved_frames[k])
+                    continue;
+                uint32_t rem = am->saved_frames[k] - skip;
+                am->hdrs[s].samplePtr = (uint32_t)(uintptr_t)(am->hw_bufs[s] + skip * 2u);
+                am->hdrs[s].numFrames = rem;
+                RecSndCommand bcmd = {kRecBufferCmd, 0, (int32_t)(uintptr_t)&am->hdrs[s]};
+                RecSndCommand ccmd = {
+                    kRecCallBackCmd,
+                    (int16_t)(((am->cb_state->generation & 0x0FFFu) << 4) | (uint32_t)s),
+                    (int32_t)rem};
+                am->cb_state->slot_done[s] = 0;
+                snd_barrier();
+                if (SND.SndDoCommand(am->chan, &bcmd, true) == noErr &&
+                    SND.SndDoCommand(am->chan, &ccmd, true) == noErr) {
+                    am->slot_busy[s] = true;
+                    am->slot_frames[s] = rem;
+                    if (am->busy_count < kAudHwBufs)
+                        am->busy_order[am->busy_count++] = s;
+                }
+            }
+        }
+        am->saved_count = 0;
+        am->saved_skip_frames = 0;
         am->last_tick_sync = TickCount();
 #endif
         aud_mac_idle(am);

@@ -78,6 +78,18 @@ if(CMAKE_C_FLAGS MATCHES "-fsanitize")
 endif()
 file(GLOB AURA_MBEDTLS_PROTOCOL_SOURCES CONFIGURE_DEPENDS ${AURA_MBEDTLS_DIR}/library/*.c)
 set_source_files_properties(${AURA_MBEDTLS_PROTOCOL_SOURCES} PROPERTIES COMPILE_OPTIONS "-Os")
+if(AURA_MACOS9)
+    # Optimize hot TLS 1.3 bulk symmetric crypto for PowerPC G3 (reduces 480p stream TLS CPU).
+    set(AURA_MBEDTLS_HOT_CRYPTO
+        ${AURA_TFPSA_DIR}/drivers/builtin/src/aes.c
+        ${AURA_TFPSA_DIR}/drivers/builtin/src/gcm.c
+        ${AURA_TFPSA_DIR}/drivers/builtin/src/chacha20.c
+        ${AURA_TFPSA_DIR}/drivers/builtin/src/poly1305.c
+        ${AURA_TFPSA_DIR}/drivers/builtin/src/chachapoly.c
+        ${AURA_TFPSA_DIR}/drivers/builtin/src/sha256.c
+        ${AURA_MBEDTLS_DIR}/library/ssl_msg.c)
+    set_source_files_properties(${AURA_MBEDTLS_HOT_CRYPTO} PROPERTIES COMPILE_OPTIONS "-O3;-mtune=750")
+endif()
 # The library calls three functions of the engine (the clocks and the
 # entropy source in src/net/tls_platform.c). They are in the object file
 # that every user of the library pulls in first (tls.c calls it), and
