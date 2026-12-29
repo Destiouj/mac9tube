@@ -2089,6 +2089,8 @@ int main(void)
     unsigned long last_ctrl_tick = 0;
     unsigned long last_ent_tick = 0;
     unsigned long last_bg_net_tick = 0;
+    unsigned long last_wne_tick = 0;
+    unsigned long last_http_dbg_tick = 0;
 
     while (g_app.running) {
         bool rec_playing = rec_player_is_playing(g_app.rec);
@@ -2106,7 +2108,12 @@ int main(void)
                    debug_http_busy(g_app.dbg_http) || (thumbs_busy && !vid_active) ||
                    (g_app.net && au_net_active(g_app.net) > 0);
         EventRecord ev;
-        if (WaitNextEvent(everyEvent, &ev, (urgent_net || playing) ? 0L : (hot ? 1L : 8L), NULL)) {
+        unsigned long loop_tick = TickCount();
+        bool rec_fs = rec_vid && rec_player_is_fullscreen(g_app.rec);
+        bool do_wne = !rec_fs || (loop_tick - last_wne_tick) >= 3UL;
+        if (do_wne)
+            last_wne_tick = loop_tick;
+        if (do_wne && WaitNextEvent(everyEvent, &ev, (urgent_net || playing) ? 0L : (hot ? 1L : 8L), NULL)) {
             if (g_app.entropy)
                 au_mac_entropy_event(g_app.entropy, &ev);
             if (!updater_handle_event(&ev) && !prefs_win_handle_event(&ev) && !info_win_handle_event(&ev) &&
@@ -2178,8 +2185,12 @@ int main(void)
          * defer non-urgent background work so H.264 + audio get maximum CPU. */
         if (g_app.proxy && local_proxy_busy(g_app.proxy))
             local_proxy_idle(g_app.proxy);
-        if (g_app.dbg_http && debug_http_is_running(g_app.dbg_http))
-            debug_http_idle(g_app.dbg_http);
+        if (g_app.dbg_http && debug_http_is_running(g_app.dbg_http)) {
+            if (!rec_vid || debug_http_busy(g_app.dbg_http) || (loop_tick - last_http_dbg_tick) >= 6UL) {
+                last_http_dbg_tick = loop_tick;
+                debug_http_idle(g_app.dbg_http);
+            }
+        }
 
         unsigned long now = TickCount();
         if (g_app.entropy && (!vid_active || (now - last_ent_tick) >= 60UL)) {

@@ -282,7 +282,32 @@ void vid_blit_uyvy(const VidFrame *f, uint8_t *dst, int dst_stride_bytes, bool y
                     const uint32_t *wy0 = (const uint32_t *)py0;
                     const uint32_t *wy1 = (const uint32_t *)py1;
                     int quads = pairs >> 1;
-                    for (int q = 0; q < quads; q++) {
+                    bool dcbz_ok = ((((uintptr_t)dw0 | (uintptr_t)dw1) & 31u) == 0);
+                    int q = 0;
+                    /* 16-pixel (32-byte cache line) unrolled PPC G3/G4 loop with dcbz to avoid
+                     * SDRAM read-for-ownership on write-allocate L1/L2 cache (~2x faster UYVY pack). */
+                    if (dcbz_ok) {
+                        int lines32 = quads >> 2;
+                        for (int cl = 0; cl < lines32; cl++) {
+                            uint32_t *o0 = dw0 + px;
+                            uint32_t *o1 = dw1 + px;
+#if defined(__powerpc__) || defined(__ppc__)
+                            __asm__ __volatile__("dcbz 0, %0" : : "r"(o0) : "memory");
+                            __asm__ __volatile__("dcbz 0, %0" : : "r"(o1) : "memory");
+#endif
+                            for (int j = 0; j < 4; j++, q++, px += 2) {
+                                uint32_t uv0 = ((uint32_t)up[px] << 24) | ((uint32_t)vp[px] << 8);
+                                uint32_t uv1 = ((uint32_t)up[px + 1] << 24) | ((uint32_t)vp[px + 1] << 8);
+                                uint32_t y4a = wy0[q];
+                                o0[j * 2] = uv0 | ((y4a >> 8) & 0x00FF0000u) | ((y4a >> 16) & 0x000000FFu);
+                                o0[j * 2 + 1] = uv1 | ((y4a << 8) & 0x00FF0000u) | (y4a & 0x000000FFu);
+                                uint32_t y4b = wy1[q];
+                                o1[j * 2] = uv0 | ((y4b >> 8) & 0x00FF0000u) | ((y4b >> 16) & 0x000000FFu);
+                                o1[j * 2 + 1] = uv1 | ((y4b << 8) & 0x00FF0000u) | (y4b & 0x000000FFu);
+                            }
+                        }
+                    }
+                    for (; q < quads; q++) {
                         uint32_t u0 = up[px];
                         uint32_t v0 = vp[px];
                         uint32_t u1 = up[px + 1];

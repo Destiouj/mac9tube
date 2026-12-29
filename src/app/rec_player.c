@@ -672,11 +672,12 @@ static bool ensure_icm(RecPlayer *p, WindowPtr aw, int w, int h, const Rect *dst
 
     size_t bsz = (size_t)w * (size_t)h * 2u;
     OSErr mem_err = noErr;
-    Handle bh = TempNewHandle((Size)bsz, &mem_err);
+    /* Allocate +32 bytes so icm_buf is 32-byte cache-line aligned for PPC G3 dcbz! */
+    Handle bh = TempNewHandle((Size)(bsz + 32u), &mem_err);
     if (bh && mem_err == noErr) {
         HLock(bh);
         p->icm_buf_h = bh;
-        p->icm_buf = (uint8_t *)*bh;
+        p->icm_buf = (uint8_t *)(((uintptr_t)(*bh) + 31u) & ~(uintptr_t)31u);
     } else {
         p->icm_buf = au_alloc(bsz);
     }
@@ -1739,11 +1740,11 @@ static void step_playing(RecPlayer *p)
             /* Adaptive G3/slow-CPU frame-sync rescue */
             int32_t late = (int32_t)now_ms - (int32_t)feed_ms;
             if (is_g3) {
-                /* G3: keep deblocking off (skip_loop=2); generous hysteresis so normal TLS refill
-                 * blips (80-110 ms) never trigger needless B-frame drops. */
-                if (late > 140)
+                /* G3: keep deblocking off (skip_loop=2); generous hysteresis so 360p30 holds
+                 * smooth 30 fps without premature B-frame drops at 150-180 ms. */
+                if (late > 220)
                     p->g3_skip_b = true;
-                else if (late < 40)
+                else if (late < 60)
                     p->g3_skip_b = false;
                 vid_dec_set_skip(p->vdec, 2, p->g3_skip_b ? 1 : 0);
             } else {
